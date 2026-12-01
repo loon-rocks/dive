@@ -760,7 +760,7 @@ pub enum McpCommand {
     },
     /// Sign in to a server that uses OAuth, in your browser
     #[command(
-        after_long_help = "Opens the server's sign-in page in your browser and waits up to 5 minutes for you to approve. The page's address is printed too, for when no browser opens. Only servers with a `url` sign in.\n\nA server defined in this project's .dive/config.toml signs in for this project; one defined in the global config signs in for every project. --project or --global picks the other. A project's own sign-in is used instead of the global one, and no project sees another's. An isolated project uses and makes only its own sign-ins, so it refuses --global. Sign-ins are kept in the OS credential store, shared with Loon Dive, and refresh on their own.\n\nExamples:\n  dive mcp login linear\n  dive mcp login linear --project"
+        after_long_help = "Opens the server's sign-in page in your browser and waits up to 5 minutes for you to approve. The page's address is printed too, for when no browser opens. Only servers with a `url` sign in.\n\nA server defined in this project's .dive/config.toml signs in for this project; one defined in the global config signs in for every project. --project or --global picks the other. A project's own sign-in is used instead of the global one, and no project sees another's. An isolated project uses and changes only its own sign-ins, so it refuses --global. Sign-ins are kept in the OS credential store, shared with Loon Dive, and refresh on their own.\n\nExamples:\n  dive mcp login linear\n  dive mcp login linear --project"
     )]
     Login {
         #[arg(help = "The server name, as configured under `[mcp.<name>]`")]

@@ -875,6 +875,28 @@ fn a_save_that_leaves_an_existing_problem_alone_goes_through_and_a_new_problem_i
     .unwrap_err()
     .to_string();
     assert!(error.contains("nowhere"), "{error}");
+    let error = save_role_in(
+        &layers,
+        None,
+        &RoleEdit {
+            kind: None,
+            role: "judge".to_string(),
+            provider: "local-gateway".to_string(),
+            model: "m".to_string(),
+            temperature: None,
+            description: None,
+            fallbacks: vec![Fallback {
+                provider: "typo".to_string(),
+                model: "m".to_string(),
+                temperature: None,
+                images: None,
+            }],
+            images: None,
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("typo"), "{error}");
     save_role_in(
         &layers,
         Some("assistant"),

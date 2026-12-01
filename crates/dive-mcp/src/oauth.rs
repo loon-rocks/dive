@@ -70,7 +70,7 @@ impl Saved {
 }
 
 pub const ISOLATED_GLOBAL_SIGN_IN: &str =
-    "this project is isolated, so it never uses sign-ins shared by every project; sign in for this project instead";
+    "this project is isolated, so it never uses or changes sign-ins shared by every project; sign in for this project instead";
 
 #[derive(Clone)]
 pub struct SignIns {
@@ -106,6 +106,9 @@ impl SignIns {
     }
 
     pub fn sign_out(&self, url: &str, scope: SignInScope) -> Result<bool, StoreError> {
+        if self.isolated && scope == SignInScope::Global {
+            return Err(StoreError::Failed(ISOLATED_GLOBAL_SIGN_IN.to_string()));
+        }
         self.store.remove(url, self.target(scope)?)
     }
 
@@ -589,7 +592,8 @@ mod tests {
             isolated.status(URL).unwrap().unwrap().scope,
             SignInScope::Project
         );
-        assert!(isolated.sign_out(URL, SignInScope::Global).unwrap());
+        assert!(isolated.sign_out(URL, SignInScope::Global).is_err());
+        assert!(store.load(URL, None).unwrap().is_some());
     }
 
     #[test]

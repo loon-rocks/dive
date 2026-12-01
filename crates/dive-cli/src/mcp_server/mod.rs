@@ -125,7 +125,12 @@ impl DiveServer {
 pub(crate) fn runtime() -> Result<Runtime> {
     let loaded = project::config()?;
     let packs = dive_runtime::runtime::load_packs(&loaded)?;
-    Runtime::with_packs(loaded.config, packs, crate::host::options())
+    let runtime = Runtime::with_packs(loaded.config, packs, crate::host::options())?;
+    Ok(if project::is_pinned() {
+        runtime.signing_in_for(&dive_runtime::runtime::Workspace::current())
+    } else {
+        runtime
+    })
 }
 
 /// Turn an [`Outcome`] into a tool result.

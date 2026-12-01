@@ -12,7 +12,8 @@ mod resolve;
 mod load_tests;
 
 pub use load::{
-    check_installed_name, inspect_pack, literal_self_names, load_pack, LoadedPack, MIGRATIONS_DIR,
+    check_installed_name, inspect_pack, inspect_pack_for, literal_self_names, load_pack,
+    LoadedPack, MIGRATIONS_DIR,
 };
 pub use resolve::{resolve_agent, resolve_name, resolve_plan_steps, SELF_PREFIX};
 

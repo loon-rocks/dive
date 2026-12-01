@@ -485,12 +485,18 @@ fn check_name(what: &str, name: &str) -> Result<()> {
 }
 
 pub(crate) fn validate(layers: &Layers, candidate: &str) -> Result<()> {
-    let problems = check(layers, candidate)?;
+    let problems = match check(layers, candidate)? {
+        Checked::Unloadable(problem) => bail!(problem),
+        Checked::Loads(problems) => problems,
+    };
     if problems.is_empty() {
         return Ok(());
     }
     let existing = match std::fs::read_to_string(&layers.file) {
-        Ok(current) => check(layers, &current).unwrap_or_default(),
+        Ok(current) => match check(layers, &current) {
+            Ok(Checked::Loads(existing)) => existing,
+            _ => Vec::new(),
+        },
         Err(_) => Vec::new(),
     };
     match problems
@@ -502,7 +508,12 @@ pub(crate) fn validate(layers: &Layers, candidate: &str) -> Result<()> {
     }
 }
 
-fn check(layers: &Layers, candidate: &str) -> Result<Vec<String>> {
+enum Checked {
+    Unloadable(String),
+    Loads(Vec<String>),
+}
+
+fn check(layers: &Layers, candidate: &str) -> Result<Checked> {
     let dir = layers
         .file
         .parent()
@@ -528,31 +539,40 @@ fn check(layers: &Layers, candidate: &str) -> Result<Vec<String>> {
     let config = match dive_config::load_from(&paths, &Placeholder) {
         Ok(loaded) => loaded.config,
         Err(error) => {
-            return Ok(vec![format!("{error:#}").replace(
+            return Ok(Checked::Unloadable(format!("{error:#}").replace(
                 &temp.path().display().to_string(),
                 &layers.file.display().to_string(),
-            )])
+            )))
         }
     };
-    let problems: Vec<String> = config
-        .models
-        .iter()
-        .filter(|(_, choice)| !config.providers.contains_key(&choice.provider))
-        .map(|(role, choice)| {
-            format!(
+    Ok(Checked::Loads(role_problems(&config)))
+}
+
+fn role_problems(config: &dive_config::Config) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut base = config.clone();
+    base.models = dive_config::ModelRoles::default();
+    if let Err(error) = dive_llm::ModelRouter::from_config(&base) {
+        problems.push(error.to_string());
+    }
+    for (role, choice) in config.models.iter() {
+        if !config.providers.contains_key(&choice.provider) {
+            problems.push(format!(
                 "[models.{role}] uses provider '{}', which isn't configured",
                 choice.provider
-            )
-        })
-        .collect();
-    if !problems.is_empty() {
-        return Ok(problems);
+            ));
+            continue;
+        }
+        let mut one = base.clone();
+        one.models = dive_config::ModelRoles::from([(role, choice.clone())]);
+        if let Err(error) = dive_llm::ModelRouter::from_config(&one) {
+            let problem = error.to_string();
+            if !problems.contains(&problem) {
+                problems.push(problem);
+            }
+        }
     }
-    Ok(dive_llm::ModelRouter::from_config(&config)
-        .err()
-        .map(|error| error.to_string())
-        .into_iter()
-        .collect())
+    problems
 }
 
 pub(crate) fn edit(

@@ -543,6 +543,9 @@ pub fn remove(
     scope: SecretScope,
 ) -> Result<SecretRemoved> {
     check_name(name)?;
+    if scope == SecretScope::Shared && workspace.is_isolated() {
+        bail!("this project is isolated, so it never touches shared values; remove {name} from outside the project");
+    }
     let removed = match scope {
         SecretScope::Shared => secrets.store.remove_in(name, None)?,
         SecretScope::Project => match project_id(workspace) {

@@ -55,6 +55,20 @@ pub fn inspect_pack(
     include: &[String],
     exclude: &[String],
 ) -> (LoadedPack, Vec<String>) {
+    let layer_config = source
+        .dir
+        .parent()
+        .and_then(Path::parent)
+        .map(|layer| layer.join("config.toml"));
+    inspect_pack_for(source, include, exclude, layer_config)
+}
+
+pub fn inspect_pack_for(
+    source: PackSource,
+    include: &[String],
+    exclude: &[String],
+    layer_config: Option<PathBuf>,
+) -> (LoadedPack, Vec<String>) {
     let pack = source.name.clone();
     let mut problems = Vec::new();
     if let Err(problem) = check_pack_name(&pack) {
@@ -117,11 +131,6 @@ pub fn inspect_pack(
         .collect();
     problems.extend(long_names(&items));
 
-    let layer_config = source
-        .dir
-        .parent()
-        .and_then(Path::parent)
-        .map(|layer| layer.join("config.toml"));
     let isolated = layer_config
         .as_deref()
         .is_some_and(dive_config::is_isolated);

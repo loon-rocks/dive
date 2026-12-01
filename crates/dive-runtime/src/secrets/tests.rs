@@ -257,6 +257,21 @@ fn an_isolated_project_refuses_to_store_a_shared_value() {
 }
 
 #[test]
+fn an_isolated_project_refuses_to_remove_a_shared_value() {
+    let (_dir, workspace) = isolated_workspace();
+    let secrets = secrets(
+        MemorySecrets::env(),
+        MemorySecrets::store().with("TOKEN", "shared"),
+    );
+    let error = remove(&secrets, &workspace, "TOKEN", SecretScope::Shared).unwrap_err();
+    assert!(error.to_string().contains("isolated"), "{error}");
+    assert_eq!(
+        secrets.store.get("TOKEN").unwrap().as_deref(),
+        Some("shared")
+    );
+}
+
+#[test]
 fn set_and_remove_go_through_the_store() {
     let (_dir, workspace) = project_workspace(None);
     let secrets = secrets(
