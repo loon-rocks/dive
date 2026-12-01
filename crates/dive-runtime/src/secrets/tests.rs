@@ -168,8 +168,107 @@ fn project_workspace(id: Option<&str>) -> (tempfile::TempDir, Workspace) {
 
 fn in_use(secrets: &Secrets, workspace: &Workspace, name: &str) -> Option<Layer> {
     secrets
-        .values(name, project_id(workspace).as_deref())
+        .values(
+            name,
+            project_id(workspace).as_deref(),
+            workspace.is_isolated(),
+        )
         .in_use()
+}
+
+const ISOLATED: &str =
+    "version = 9\n[project]\nid = \"p1\"\nisolate = true\n[settings]\ndata_dir = \"${DIVE_T_DIR}\"\n";
+
+fn isolated_workspace() -> (tempfile::TempDir, Workspace) {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), ".dive/config.toml", ISOLATED);
+    let workspace = Workspace::new(dir.path());
+    assert!(workspace.is_isolated());
+    (dir, workspace)
+}
+
+#[test]
+fn an_isolated_project_never_resolves_a_shared_value() {
+    let (_dir, workspace) = isolated_workspace();
+    let shared_only = secrets(
+        MemorySecrets::env(),
+        MemorySecrets::store().with("DIVE_T_DIR", "/shared"),
+    );
+    let error = dive_config::load_from(&workspace.layers(), &shared_only.resolver()).unwrap_err();
+    assert!(format!("{error:#}").contains("DIVE_T_DIR"), "{error:#}");
+    assert_eq!(in_use(&shared_only, &workspace, "DIVE_T_DIR"), None);
+    assert_eq!(reveal(&shared_only, &workspace, "DIVE_T_DIR"), None);
+
+    let with_project = secrets(
+        MemorySecrets::env(),
+        MemorySecrets::store()
+            .with("DIVE_T_DIR", "/shared")
+            .with_project("DIVE_T_DIR", "p1", "/project"),
+    );
+    let loaded = dive_config::load_from(&workspace.layers(), &with_project.resolver()).unwrap();
+    assert_eq!(loaded.config.settings.data_dir, PathBuf::from("/project"));
+
+    let from_env = secrets(
+        MemorySecrets::env().with("DIVE_T_DIR", "/env"),
+        MemorySecrets::store().with("DIVE_T_DIR", "/shared"),
+    );
+    let loaded = dive_config::load_from(&workspace.layers(), &from_env.resolver()).unwrap();
+    assert_eq!(loaded.config.settings.data_dir, PathBuf::from("/env"));
+}
+
+#[test]
+fn an_isolated_project_lists_no_shared_values() {
+    let (_dir, workspace) = isolated_workspace();
+    let secrets = secrets(
+        MemorySecrets::env(),
+        MemorySecrets::store()
+            .with("DIVE_T_DIR", "/shared")
+            .with("ONLY_SHARED", "shared-value"),
+    );
+    let listed = list(&workspace, &secrets);
+    assert!(listed.isolated);
+    assert!(listed
+        .secrets
+        .iter()
+        .all(|entry| entry.name != "ONLY_SHARED"));
+    let entry = listed
+        .secrets
+        .iter()
+        .find(|entry| entry.name == "DIVE_T_DIR")
+        .unwrap();
+    assert_eq!(entry.shared_value, None);
+    assert_eq!(entry.status, SecretStatus::Missing);
+    let shown = show(&workspace, &secrets, "DIVE_T_DIR").unwrap();
+    assert!(shown.isolated);
+    assert_eq!(shown.shared_value, None);
+    assert_eq!(shown.in_use, None);
+}
+
+#[test]
+fn an_isolated_project_refuses_to_store_a_shared_value() {
+    let (_dir, workspace) = isolated_workspace();
+    let secrets = secrets(MemorySecrets::env(), MemorySecrets::store());
+    let error = set(&secrets, &workspace, "TOKEN", "v", SecretScope::Shared).unwrap_err();
+    assert!(error.to_string().contains("isolated"), "{error}");
+    assert_eq!(secrets.store.get("TOKEN").unwrap(), None);
+    let saved = set(&secrets, &workspace, "TOKEN", "v", SecretScope::Project).unwrap();
+    assert_eq!(saved.project.as_deref(), Some("p1"));
+    assert_eq!(in_use(&secrets, &workspace, "TOKEN"), Some(Layer::Project));
+}
+
+#[test]
+fn an_isolated_project_refuses_to_remove_a_shared_value() {
+    let (_dir, workspace) = isolated_workspace();
+    let secrets = secrets(
+        MemorySecrets::env(),
+        MemorySecrets::store().with("TOKEN", "shared"),
+    );
+    let error = remove(&secrets, &workspace, "TOKEN", SecretScope::Shared).unwrap_err();
+    assert!(error.to_string().contains("isolated"), "{error}");
+    assert_eq!(
+        secrets.store.get("TOKEN").unwrap().as_deref(),
+        Some("shared")
+    );
 }
 
 #[test]
@@ -383,7 +482,7 @@ fn stored_names_are_listed_even_when_nothing_references_them() {
     write(
         dir.path(),
         "config.toml",
-        "version = 5\n[project]\nid = \"p1\"\n",
+        "version = 5\n[project]\nid = \"p1\"\n[tools]\npaths = []\n",
     );
     let secrets = secrets(
         MemorySecrets::env(),

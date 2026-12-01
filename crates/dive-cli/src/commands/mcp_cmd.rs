@@ -6,15 +6,14 @@ use crate::commands::outcome::{report, Outcome};
 use anyhow::{bail, Result};
 use dive_mcp::{McpManager, SignIn, SignInScope};
 use dive_runtime::ops;
-use dive_runtime::runtime::{system_sign_ins, Workspace};
+use dive_runtime::runtime::{workspace_sign_ins, Workspace};
 use std::io::IsTerminal;
 
 pub async fn run(command: McpCommand) -> Result<()> {
     let loaded = crate::host::load_config()?;
     let workspace = Workspace::current();
-    let manager = McpManager::new(loaded.config.mcp.clone()).with_sign_ins(system_sign_ins(
-        dive_runtime::secrets::project_id(&workspace),
-    ));
+    let manager =
+        McpManager::new(loaded.config.mcp.clone()).with_sign_ins(workspace_sign_ins(&workspace));
 
     let result = match command {
         McpCommand::List { json } => list(&loaded.config, &manager).map(|o| (o, json)),

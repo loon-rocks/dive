@@ -1030,6 +1030,8 @@ impl SaveRequest<'_> {
     }
 }
 
+const ISOLATED_EVERYWHERE: &str = "this project is isolated, so it never loads items saved everywhere; save them to this project instead";
+
 fn scoped_dir(scope: Scope, root: Option<&Path>) -> Option<PathBuf> {
     match scope {
         Scope::Configured => None,
@@ -1152,6 +1154,11 @@ pub async fn save_network(
     } = request;
     if pipeline.drafted.drafting_disabled {
         return Err(dive_core::pipeline::DRAFTING_DISABLED.to_string());
+    }
+    if matches!(scope, Scope::Everywhere)
+        && root.is_some_and(|root| crate::runtime::Workspace::new(root).is_isolated())
+    {
+        return Err(ISOLATED_EVERYWHERE.to_string());
     }
     let scoped = scoped_dir(scope, root);
     let network = draft.lock().unwrap().network.clone();

@@ -111,3 +111,41 @@ fn env_references_read_names_and_defaults() {
         ]
     );
 }
+
+#[test]
+fn an_isolated_lookup_reads_the_environment_and_the_project_but_never_the_shared_value() {
+    let shared_only = chain(
+        MemorySecrets::env(),
+        MemorySecrets::store().with("TOKEN", "shared"),
+    );
+    let open = InProject::new(shared_only.clone(), Some("p1".to_string()));
+    assert_eq!(open.resolve("TOKEN").unwrap().value, "shared");
+    let isolated = InProject::new(shared_only, Some("p1".to_string())).isolated(true);
+    assert_eq!(isolated.resolve("TOKEN"), None);
+    assert_eq!(isolated.resolve_in("TOKEN", None), None);
+
+    let with_project = chain(
+        MemorySecrets::env(),
+        MemorySecrets::store()
+            .with("TOKEN", "shared")
+            .with_project("TOKEN", "p1", "project"),
+    );
+    let isolated = InProject::new(with_project, Some("p1".to_string())).isolated(true);
+    assert_eq!(isolated.resolve("TOKEN").unwrap().value, "project");
+
+    let from_env = chain(
+        MemorySecrets::env().with("TOKEN", "env"),
+        MemorySecrets::store().with("TOKEN", "shared"),
+    );
+    let isolated = InProject::new(from_env, None).isolated(true);
+    assert_eq!(isolated.resolve("TOKEN").unwrap().value, "env");
+    let no_project = InProject::new(
+        chain(
+            MemorySecrets::env(),
+            MemorySecrets::store().with("TOKEN", "shared"),
+        ),
+        None,
+    )
+    .isolated(true);
+    assert_eq!(no_project.resolve("TOKEN"), None);
+}

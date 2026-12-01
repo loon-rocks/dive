@@ -5,7 +5,7 @@ use super::models::{
 use crate::runtime::Workspace;
 use crate::secrets::Secrets;
 use anyhow::Result;
-use dive_config::secrets::{InProject, SecretSource};
+use dive_config::secrets::SecretSource;
 use dive_config::{FilesBackend, FilesConfig, StorageBackend};
 use dive_core::files::BlobStore;
 use serde::{Deserialize, Serialize};
@@ -146,7 +146,7 @@ fn key_entry(raw: Option<String>, resolver: &dyn SecretSource) -> KeyEntry {
 }
 
 pub fn view(workspace: &Workspace, secrets: &Secrets) -> StorageView {
-    let resolver = InProject::new(secrets.resolver(), crate::secrets::project_id(workspace));
+    let resolver = crate::secrets::resolver_for(workspace, secrets);
     let mut view = view_layers(&Layers::of(workspace), &resolver);
     view.env_override = std::env::var(STORAGE_ENV)
         .ok()
@@ -278,7 +278,7 @@ pub fn save_in(layers: &Layers, change: &StorageEdit) -> Result<()> {
 }
 
 pub async fn probe(workspace: &Workspace, secrets: &Secrets, files: &FilesEdit) -> FilesProbe {
-    let resolver = InProject::new(secrets.resolver(), crate::secrets::project_id(workspace));
+    let resolver = crate::secrets::resolver_for(workspace, secrets);
     probe_with(files, &resolver).await
 }
 

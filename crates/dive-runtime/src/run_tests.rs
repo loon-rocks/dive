@@ -57,7 +57,7 @@ impl ChatProvider for Marked {
     }
 }
 
-fn runtime() -> Runtime {
+fn runtime(dir: &std::path::Path) -> Runtime {
     let mut config = dive_config::Config::default();
     config.tools.paths = Vec::new();
     config.plans.paths = Vec::new();
@@ -84,6 +84,7 @@ fn runtime() -> Runtime {
     };
     Runtime::with_router(config, InstalledPacks::default(), options, router)
         .expect("the test runtime opens")
+        .on_workspace(&crate::runtime::isolated_workspace(dir))
 }
 
 #[derive(Default)]
@@ -164,7 +165,8 @@ fn agent_plan(prompts: &[&str]) -> Plan {
 
 #[tokio::test]
 async fn two_plan_runs_and_a_chat_turn_at_once_each_report_only_their_own_usage_and_events() {
-    let runtime = runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime(dir.path());
     let store = runtime.store().unwrap();
     let (sink_a, sink_b, sink_chat) = (
         Arc::new(Recorded::default()),
@@ -250,7 +252,8 @@ async fn a_runs_token_appears_in_none_of_its_entries_events_or_log_lines() {
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
 
-    let runtime = runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime(dir.path());
     let store = runtime.store().unwrap();
     let sink = Arc::new(Recorded::default());
     let run = Arc::new(Run::new(runtime.identity(), sink.clone()).with_token(RunToken::new(LEAK)));

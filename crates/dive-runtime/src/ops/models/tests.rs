@@ -74,8 +74,52 @@ fn layers(global: &str, project: Option<&str>) -> (tempfile::TempDir, Layers) {
         global: global_path,
         file,
         global_workspace: false,
+        isolated: false,
     };
     (dir, layers)
+}
+
+#[test]
+fn an_isolated_project_sees_only_its_own_providers_roles_and_prices() {
+    let (_dir, mut layers) = layers(GLOBAL, Some(PROJECT));
+    layers.isolated = true;
+    layers.load_paths = vec![layers.file.clone()];
+    let view = view_layers(&layers, &resolver());
+    assert!(!view.providers.is_empty());
+    assert!(view
+        .providers
+        .iter()
+        .all(|provider| provider.origin == Origin::Workspace));
+    assert!(view
+        .roles
+        .iter()
+        .all(|role| role.origin == Origin::Workspace));
+    assert!(view
+        .pricing
+        .iter()
+        .all(|price| price.origin == Origin::Workspace));
+    assert!(!view
+        .providers
+        .iter()
+        .any(|provider| provider.name == "anthropic"));
+}
+
+#[test]
+fn layers_of_an_isolated_workspace_read_only_the_project_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".dive")).unwrap();
+    std::fs::write(
+        dir.path().join(".dive").join("config.toml"),
+        "version = 9\n[project]\nisolate = true\n",
+    )
+    .unwrap();
+    let layers = Layers::of(&Workspace::new(dir.path()));
+    assert!(layers.isolated);
+    assert_eq!(
+        layers.read_paths(),
+        [(layers.file.clone(), Origin::Workspace)]
+    );
+    assert_eq!(layers.load_paths, std::slice::from_ref(&layers.file));
 }
 
 fn resolver() -> MemorySecrets {
@@ -446,6 +490,7 @@ fn the_global_workspace_edits_the_global_file() {
         global: global.clone(),
         file: global.clone(),
         global_workspace: true,
+        isolated: false,
         load_paths: vec![global.clone()],
     };
     let view = view_layers(&layers, &resolver());
@@ -789,4 +834,83 @@ fn a_role_description_is_written_trimmed_and_removed_when_cleared() {
     assert_eq!(planner.description.as_deref(), Some("long, careful plans"));
     save_role_in(&layers, Some("planner"), &edit(Some("  "))).unwrap();
     assert!(!text(&layers).contains("description"), "{}", text(&layers));
+}
+
+#[test]
+fn a_save_that_leaves_an_existing_problem_alone_goes_through_and_a_new_problem_is_refused() {
+    let (_dir, mut layers) = layers(
+        GLOBAL,
+        Some("version = 9\n[project]\nisolate = true\n\n[models.assistant]\nprovider = \"anthropic\"\nmodel = \"claude-opus-5-5\"\n"),
+    );
+    layers.isolated = true;
+    layers.load_paths = vec![layers.file.clone()];
+    save_provider_in(
+        &layers,
+        None,
+        &ProviderEdit {
+            name: "local-gateway".to_string(),
+            kind: ProviderKind::Openai,
+            api_key: Some("${LOCAL_GATEWAY_API_KEY}".to_string()),
+            base_url: Some("https://gateway.example".to_string()),
+            region: None,
+            profile: None,
+        },
+    )
+    .unwrap();
+    assert!(text(&layers).contains("[providers.local-gateway]"));
+    let error = save_role_in(
+        &layers,
+        None,
+        &RoleEdit {
+            kind: None,
+            role: "judge".to_string(),
+            provider: "nowhere".to_string(),
+            model: "m".to_string(),
+            temperature: None,
+            description: None,
+            fallbacks: Vec::new(),
+            images: None,
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("nowhere"), "{error}");
+    let error = save_role_in(
+        &layers,
+        None,
+        &RoleEdit {
+            kind: None,
+            role: "judge".to_string(),
+            provider: "local-gateway".to_string(),
+            model: "m".to_string(),
+            temperature: None,
+            description: None,
+            fallbacks: vec![Fallback {
+                provider: "typo".to_string(),
+                model: "m".to_string(),
+                temperature: None,
+                images: None,
+            }],
+            images: None,
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("typo"), "{error}");
+    save_role_in(
+        &layers,
+        Some("assistant"),
+        &RoleEdit {
+            kind: None,
+            role: "assistant".to_string(),
+            provider: "local-gateway".to_string(),
+            model: "m".to_string(),
+            temperature: None,
+            description: None,
+            fallbacks: Vec::new(),
+            images: None,
+        },
+    )
+    .unwrap();
+    assert!(!text(&layers).contains("\"anthropic\""));
 }

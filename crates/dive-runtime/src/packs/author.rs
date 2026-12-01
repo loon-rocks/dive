@@ -57,6 +57,17 @@ pub fn inspect(source: PackSource) -> (LoadedPack, Vec<String>) {
     (loaded, problems)
 }
 
+pub fn inspect_for(
+    source: PackSource,
+    workspace: &crate::runtime::Workspace,
+) -> (LoadedPack, Vec<String>) {
+    let layer_config = workspace.project_dir().join("config.toml");
+    let (mut loaded, mut problems) =
+        dive_core::packs::inspect_pack_for(source, &[], &[], Some(layer_config));
+    problems.extend(loaded.load_migrations());
+    (loaded, problems)
+}
+
 pub fn load_with_migrations(source: PackSource) -> Result<LoadedPack, Vec<String>> {
     let (loaded, problems) = inspect(source);
     if problems.is_empty() {

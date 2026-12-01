@@ -69,6 +69,7 @@ Sign-ins follow projects the way secrets do:
 
 - A server defined in a project's `.dive/config.toml` signs in for that project. One defined in the global config signs in for every project.
 - `--project` signs a globally defined server in for this project alone, for example to use a different account here. That project's sign-in is used instead of the global one.
+- An [isolated project](/reference/configuration#isolated-projects) uses only its own sign-ins and refuses `--global`.
 - No project ever sees another project's sign-in.
 
 `dive mcp list` shows which sign-in each server uses. `dive mcp logout linear` removes the one this project uses: its own if it has one, which falls back to the global sign-in, else the global one, which signs out every project that shares it.

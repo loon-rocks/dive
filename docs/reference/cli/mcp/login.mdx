@@ -8,7 +8,7 @@ keywords: ["dive mcp login"]
 
 Opens the server's sign-in page in your browser and waits up to 5 minutes for you to approve. The page's address is printed too, for when no browser opens. Only servers with a `url` sign in.
 
-A server defined in this project's .dive/config.toml signs in for this project; one defined in the global config signs in for every project. --project or --global picks the other. A project's own sign-in is used instead of the global one, and no project sees another's. Sign-ins are kept in the OS credential store, shared with Loon Dive, and refresh on their own.
+A server defined in this project's .dive/config.toml signs in for this project; one defined in the global config signs in for every project. --project or --global picks the other. A project's own sign-in is used instead of the global one, and no project sees another's. An isolated project uses and changes only its own sign-ins, so it refuses --global. Sign-ins are kept in the OS credential store, shared with Loon Dive, and refresh on their own.
 
 ## Arguments
 

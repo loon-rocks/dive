@@ -40,6 +40,7 @@ fn layers(global: &str, project: Option<&str>) -> (tempfile::TempDir, Layers) {
         global: global_path,
         file,
         global_workspace: false,
+        isolated: false,
     };
     (dir, layers)
 }

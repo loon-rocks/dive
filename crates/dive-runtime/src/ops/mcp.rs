@@ -124,9 +124,14 @@ pub async fn sign_in(
         SignInScope::Project => Some(dive_config::ensure_project_id(
             &workspace.project_dir().join("config.toml"),
         )?),
+        SignInScope::Global if workspace.is_isolated() => {
+            return Err(anyhow!(dive_mcp::ISOLATED_GLOBAL_SIGN_IN))
+        }
         SignInScope::Global => crate::secrets::project_id(workspace),
     };
-    let sign_ins = sign_ins_of(manager).for_project(project);
+    let sign_ins = sign_ins_of(manager)
+        .for_project(project)
+        .isolated(workspace.is_isolated());
     let signed = sign_ins
         .sign_in(server, &url, manager.app_of(server), scope, open, cancelled)
         .await?;
@@ -141,7 +146,9 @@ pub async fn sign_out(
     scope: Option<SignInScope>,
 ) -> Result<SignedOut> {
     let url = url_of(manager, server)?.to_string();
-    let sign_ins = sign_ins_of(manager).for_project(crate::secrets::project_id(workspace));
+    let sign_ins = sign_ins_of(manager)
+        .for_project(crate::secrets::project_id(workspace))
+        .isolated(workspace.is_isolated());
     let scope = match scope {
         Some(scope) => scope,
         None => sign_ins

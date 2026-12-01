@@ -42,7 +42,11 @@ Where no credential store is available, as in a container or on Linux without a 
 
 Set `isolate = true` under `[project]` in a project's `.dive/config.toml` to stop that project reading `~/.config/dive`. Dive then loads only the project's config file, with no global values beneath it, and ignores the agents, tools, plans and packs in `~/.config/dive`. Plan and tool directories inside `~/.config/dive` are dropped even when the project config lists them. Everything the project uses, including providers, models and MCP servers, must be in its own config, and `dive config path` lists only that file.
 
-Built-in tools, plans and agents still load. Secret references still read the credential store, including values every project shares.
+Built-in tools, plans and agents still load. The project also shares nothing with other projects through the credential store:
+
+- A `${NAME}` reference reads the environment, then this project's own stored value, and never the value every project shares. Store the project's values with `dive secret set NAME --project`. `dive secret set` and `dive secret rm` without `--project` are refused, and `dive secret list` shows no shared values. - An MCP server uses only this project's sign-in, never the global one. `dive mcp login` signs in for the project, and `dive mcp login --global` and `dive mcp logout --global` are refused.
+
+An isolated project can't change `~/.config/dive` either. Run from inside it, `dive config init --global`, `dive config migrate --global`, `dive pack add --global` and the other `--global` pack commands are refused, `dive pack list` shows only the project's packs, and the workbench refuses to save items for every project. Run those commands from outside the project to change the global config.
 
 `isolate` belongs in a project config. Setting it in `~/.config/dive/config.toml` fails the load.
 
