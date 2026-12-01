@@ -1576,7 +1576,9 @@ mod tests {
             storage_backend: Some("file".to_string()),
             ..Default::default()
         };
-        Runtime::with_router(config, InstalledPacks::default(), options, router).unwrap()
+        Runtime::with_router(config, InstalledPacks::default(), options, router)
+            .unwrap()
+            .on_workspace(&crate::runtime::isolated_workspace(dir))
     }
 
     #[derive(Default)]

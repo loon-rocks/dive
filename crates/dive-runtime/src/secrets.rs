@@ -45,22 +45,27 @@ impl Secrets {
             .filter(|value| !value.is_empty())
     }
 
-    fn read_error(&self, name: &str, project: Option<&str>) -> Option<String> {
+    fn read_error(&self, name: &str, project: Option<&str>, isolated: bool) -> Option<String> {
         if self.store.status().is_err() {
             return None;
         }
-        let layers = project.map(Some).into_iter().chain(std::iter::once(None));
+        let shared = (!isolated).then_some(None);
+        let layers = project.map(Some).into_iter().chain(shared);
         layers
             .filter_map(|layer| self.store.get_in(name, layer).err())
             .map(|error| error.to_string())
             .next()
     }
 
-    fn values(&self, name: &str, project: Option<&str>) -> Values {
+    fn values(&self, name: &str, project: Option<&str>, isolated: bool) -> Values {
         Values {
             env: self.env_value(name),
             project: project.and_then(|id| self.store_value(name, Some(id))),
-            shared: self.store_value(name, None),
+            shared: if isolated {
+                None
+            } else {
+                self.store_value(name, None)
+            },
         }
     }
 
@@ -217,6 +222,7 @@ pub struct SecretList {
     pub count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    pub isolated: bool,
     pub store: StoreState,
     pub problems: Vec<String>,
 }
@@ -237,6 +243,7 @@ pub struct SecretDetail {
     pub shared_value: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    pub isolated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub references: Vec<Reference>,
@@ -297,6 +304,14 @@ pub fn project_id(workspace: &Workspace) -> Option<String> {
     dive_config::project_id(&workspace.layers())
 }
 
+pub fn resolver_for(
+    workspace: &Workspace,
+    secrets: &Secrets,
+) -> dive_core::secrets::InProject<ChainedSource> {
+    dive_core::secrets::InProject::new(secrets.resolver(), project_id(workspace))
+        .isolated(workspace.is_isolated())
+}
+
 fn project_config(workspace: &Workspace) -> PathBuf {
     workspace.project_dir().join("config.toml")
 }
@@ -305,6 +320,7 @@ struct Collected {
     references: BTreeMap<String, Vec<Reference>>,
     problems: Vec<String>,
     project: Option<String>,
+    isolated: bool,
 }
 
 fn resolve_dir(root: &Path, path: &Path) -> PathBuf {
@@ -320,6 +336,7 @@ fn collect(workspace: &Workspace, secrets: &Secrets) -> Collected {
     collect_layers(&workspace.layers(), workspace.root(), secrets)
 }
 fn collect_layers(paths: &[PathBuf], root: &Path, secrets: &Secrets) -> Collected {
+    let isolated = paths.iter().any(|path| dive_config::is_isolated(path));
     let mut found = Vec::new();
     let mut problems = Vec::new();
     for path in paths {
@@ -337,7 +354,10 @@ fn collect_layers(paths: &[PathBuf], root: &Path, secrets: &Secrets) -> Collecte
     }
     match dive_config::load_from(paths, &secrets.resolver()) {
         Err(error) => problems.push(format!("{error:#}")),
-        Ok(loaded) => {
+        Ok(mut loaded) => {
+            if isolated {
+                dive_config::without_global_paths(&mut loaded.config);
+            }
             let dirs: Vec<PathBuf> = loaded
                 .config
                 .tools
@@ -390,6 +410,7 @@ fn collect_layers(paths: &[PathBuf], root: &Path, secrets: &Secrets) -> Collecte
         references: grouped,
         problems,
         project: dive_config::project_id(paths),
+        isolated,
     }
 }
 
@@ -397,32 +418,35 @@ pub fn list(workspace: &Workspace, secrets: &Secrets) -> SecretList {
     listed(collect(workspace, secrets), secrets)
 }
 
-fn stored_names(secrets: &Secrets, project: Option<&str>) -> Vec<String> {
+fn stored_names(secrets: &Secrets, project: Option<&str>, isolated: bool) -> Vec<String> {
     secrets
         .store
         .accounts()
         .unwrap_or_default()
         .iter()
         .filter_map(|account| dive_core::secrets::split_account(account))
-        .filter(|(_, scope)| scope.is_none() || *scope == project)
+        .filter(|(_, scope)| {
+            (scope.is_none() && !isolated) || (scope.is_some() && *scope == project)
+        })
         .map(|(name, _)| name.to_string())
         .collect()
 }
 
 fn listed(mut collected: Collected, secrets: &Secrets) -> SecretList {
-    for name in stored_names(secrets, collected.project.as_deref()) {
+    for name in stored_names(secrets, collected.project.as_deref(), collected.isolated) {
         collected.references.entry(name).or_default();
     }
     let project = collected.project.as_deref();
+    let isolated = collected.isolated;
     let entries: Vec<SecretEntry> = collected
         .references
         .into_iter()
         .map(|(name, references)| {
-            let values = secrets.values(&name, project);
+            let values = secrets.values(&name, project, isolated);
             SecretEntry {
                 status: values.status(),
                 in_use: values.in_use(),
-                read_error: secrets.read_error(&name, project),
+                read_error: secrets.read_error(&name, project, isolated),
                 env_value: values.masked(Layer::Env),
                 project_value: values.masked(Layer::Project),
                 shared_value: values.masked(Layer::Shared),
@@ -436,6 +460,7 @@ fn listed(mut collected: Collected, secrets: &Secrets) -> SecretList {
         count: entries.len(),
         secrets: entries,
         project: collected.project.clone(),
+        isolated,
         store: secrets.store_state(),
         problems: collected.problems,
     }
@@ -447,17 +472,19 @@ pub fn show(workspace: &Workspace, secrets: &Secrets, name: &str) -> Result<Secr
 }
 
 fn detail(mut collected: Collected, secrets: &Secrets, name: &str) -> SecretDetail {
-    let values = secrets.values(name, collected.project.as_deref());
+    let isolated = collected.isolated;
+    let values = secrets.values(name, collected.project.as_deref(), isolated);
     let references = collected.references.remove(name).unwrap_or_default();
     SecretDetail {
         name: name.to_string(),
         status: values.status(),
         in_use: values.in_use(),
-        read_error: secrets.read_error(name, collected.project.as_deref()),
+        read_error: secrets.read_error(name, collected.project.as_deref(), isolated),
         env_value: values.masked(Layer::Env),
         project_value: values.masked(Layer::Project),
         shared_value: values.masked(Layer::Shared),
         project: collected.project.take(),
+        isolated,
         description: description(&references),
         references,
         store: secrets.store_state(),
@@ -466,7 +493,11 @@ fn detail(mut collected: Collected, secrets: &Secrets, name: &str) -> SecretDeta
 }
 
 pub fn reveal(secrets: &Secrets, workspace: &Workspace, name: &str) -> Option<String> {
-    let values = secrets.values(name, project_id(workspace).as_deref());
+    let values = secrets.values(
+        name,
+        project_id(workspace).as_deref(),
+        workspace.is_isolated(),
+    );
     let layer = values.in_use()?;
     values.value(layer).cloned()
 }
@@ -482,6 +513,9 @@ pub fn set(
     if value.is_empty() {
         bail!("no value given for {name}; an empty value is never stored");
     }
+    if scope == SecretScope::Shared && workspace.is_isolated() {
+        bail!("this project is isolated, so it never reads shared values; store {name} as a project value instead");
+    }
     secrets.store.status()?;
     let project = match scope {
         SecretScope::Project => Some(dive_config::ensure_project_id(&project_config(workspace))?),
@@ -492,7 +526,7 @@ pub fn set(
         SecretScope::Shared => None,
     };
     secrets.store.set_in(name, target, value)?;
-    let values = secrets.values(name, project.as_deref());
+    let values = secrets.values(name, project.as_deref(), workspace.is_isolated());
     let shadowed_by = values.in_use().filter(|layer| *layer < scope.layer());
     Ok(SecretSaved {
         name: name.to_string(),

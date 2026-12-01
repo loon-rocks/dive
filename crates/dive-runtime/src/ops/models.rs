@@ -1,7 +1,7 @@
 use crate::runtime::Workspace;
 use crate::secrets::Secrets;
 use anyhow::{anyhow, bail, Context, Result};
-use dive_config::secrets::{InProject, Origin as SecretOrigin, Resolved, SecretSource};
+use dive_config::secrets::{Origin as SecretOrigin, Resolved, SecretSource};
 use dive_config::{
     FallbackChoice, ModelChoice, ModelKind, ModelPrice, PriceTier, ProviderConfig, ProviderKind,
     CONFIG_FORMAT, FORMAT_KEY,
@@ -162,6 +162,7 @@ pub struct Layers {
     pub global: PathBuf,
     pub file: PathBuf,
     pub global_workspace: bool,
+    pub isolated: bool,
     pub load_paths: Vec<PathBuf>,
 }
 
@@ -183,12 +184,13 @@ impl Layers {
             global,
             file,
             global_workspace,
+            isolated: workspace.is_isolated(),
             load_paths,
         }
     }
 
     pub(crate) fn read_paths(&self) -> Vec<(PathBuf, Origin)> {
-        if self.global_workspace {
+        if self.global_workspace || self.isolated {
             vec![(self.file.clone(), Origin::Workspace)]
         } else {
             vec![
@@ -201,7 +203,8 @@ impl Layers {
 
 pub fn view(workspace: &Workspace, secrets: &Secrets) -> ModelsView {
     let project = crate::secrets::project_id(workspace);
-    let resolver = InProject::new(secrets.resolver(), project.clone());
+    let resolver = crate::secrets::resolver_for(workspace, secrets);
+    let isolated = workspace.is_isolated();
     let mut view = view_layers(&Layers::of(workspace), &resolver);
     if secrets.store.status().is_ok() {
         for provider in &mut view.providers {
@@ -211,7 +214,7 @@ pub fn view(workspace: &Workspace, secrets: &Secrets) -> ModelsView {
                         .as_deref()
                         .map(Some)
                         .into_iter()
-                        .chain(std::iter::once(None))
+                        .chain((!isolated).then_some(None))
                         .any(|layer| secrets.store.get_in(name, layer).is_err())
                 });
             if unreadable {
@@ -464,6 +467,10 @@ impl SecretSource for Placeholder {
             source: SecretOrigin::Env,
         })
     }
+
+    fn resolve_isolated(&self, name: &str, _project: Option<&str>) -> Option<Resolved> {
+        self.resolve(name)
+    }
 }
 
 fn check_name(what: &str, name: &str) -> Result<()> {
@@ -478,6 +485,24 @@ fn check_name(what: &str, name: &str) -> Result<()> {
 }
 
 pub(crate) fn validate(layers: &Layers, candidate: &str) -> Result<()> {
+    let problems = check(layers, candidate)?;
+    if problems.is_empty() {
+        return Ok(());
+    }
+    let existing = match std::fs::read_to_string(&layers.file) {
+        Ok(current) => check(layers, &current).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    match problems
+        .into_iter()
+        .find(|problem| !existing.contains(problem))
+    {
+        Some(problem) => Err(anyhow!(problem)),
+        None => Ok(()),
+    }
+}
+
+fn check(layers: &Layers, candidate: &str) -> Result<Vec<String>> {
     let dir = layers
         .file
         .parent()
@@ -500,23 +525,34 @@ pub(crate) fn validate(layers: &Layers, candidate: &str) -> Result<()> {
             }
         })
         .collect();
-    let loaded = dive_config::load_from(&paths, &Placeholder).map_err(|error| {
-        anyhow!(format!("{error:#}").replace(
-            &temp.path().display().to_string(),
-            &layers.file.display().to_string()
-        ))
-    })?;
-    let config = loaded.config;
-    for (role, choice) in config.models.iter() {
-        if !config.providers.contains_key(&choice.provider) {
-            bail!(
+    let config = match dive_config::load_from(&paths, &Placeholder) {
+        Ok(loaded) => loaded.config,
+        Err(error) => {
+            return Ok(vec![format!("{error:#}").replace(
+                &temp.path().display().to_string(),
+                &layers.file.display().to_string(),
+            )])
+        }
+    };
+    let problems: Vec<String> = config
+        .models
+        .iter()
+        .filter(|(_, choice)| !config.providers.contains_key(&choice.provider))
+        .map(|(role, choice)| {
+            format!(
                 "[models.{role}] uses provider '{}', which isn't configured",
                 choice.provider
-            );
-        }
+            )
+        })
+        .collect();
+    if !problems.is_empty() {
+        return Ok(problems);
     }
-    dive_llm::ModelRouter::from_config(&config).map_err(|error| anyhow!(error.to_string()))?;
-    Ok(())
+    Ok(dive_llm::ModelRouter::from_config(&config)
+        .err()
+        .map(|error| error.to_string())
+        .into_iter()
+        .collect())
 }
 
 pub(crate) fn edit(
@@ -948,7 +984,7 @@ pub async fn probe(
     secrets: &Secrets,
     provider: &ProviderEdit,
 ) -> ProviderProbe {
-    let resolver = InProject::new(secrets.resolver(), crate::secrets::project_id(workspace));
+    let resolver = crate::secrets::resolver_for(workspace, secrets);
     probe_with(provider, &resolver).await
 }
 

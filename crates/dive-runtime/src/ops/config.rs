@@ -159,13 +159,16 @@ fn layers(workspace: &Workspace) -> Vec<PathBuf> {
         .collect()
 }
 
-fn target(workspace: &Workspace, global: bool) -> PathBuf {
-    let paths = candidates(workspace);
+fn target(workspace: &Workspace, global: bool) -> Result<PathBuf> {
     if global {
+        workspace.refuse_global_write()?;
+    }
+    let paths = candidates(workspace);
+    Ok(if global {
         paths[0].clone()
     } else {
         paths[1].clone()
-    }
+    })
 }
 
 pub fn show(loaded: &LoadedConfig) -> Result<ConfigShow> {
@@ -303,7 +306,7 @@ pub async fn check(workspace: &Workspace) -> ConfigCheck {
 }
 
 pub fn migrate(workspace: &Workspace, global: bool) -> Result<Migrated> {
-    let target = target(workspace, global);
+    let target = target(workspace, global)?;
     if !target.exists() {
         bail!(
             "{} does not exist (run `dive config init{}` to create it)",
@@ -315,7 +318,7 @@ pub fn migrate(workspace: &Workspace, global: bool) -> Result<Migrated> {
 }
 
 pub fn init(workspace: &Workspace, global: bool, force: bool) -> Result<ConfigInit> {
-    let target = target(workspace, global);
+    let target = target(workspace, global)?;
     if target.exists() && !force {
         bail!(
             "{} already exists (use --force to overwrite)",
@@ -338,7 +341,7 @@ pub fn set_isolated(workspace: &Workspace, isolate: bool) -> Result<PathBuf> {
     if workspace.is_global() {
         bail!("the global config dir has no project to isolate");
     }
-    let target = target(workspace, false);
+    let target = target(workspace, false)?;
     dive_config::set_isolated(&target, isolate)?;
     Ok(target)
 }
@@ -400,6 +403,21 @@ mod tests {
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(!text.contains("[project]"), "{text}");
         assert!(text.contains("history_limit = 7"), "{text}");
+    }
+
+    #[test]
+    fn an_isolated_project_cannot_write_the_global_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path());
+        set_isolated(&workspace, true).unwrap();
+        for result in [
+            init(&workspace, true, true).map(|_| ()),
+            migrate(&workspace, true).map(|_| ()),
+        ] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("isolated"), "{error}");
+        }
+        assert!(init(&workspace, false, true).is_ok());
     }
 
     #[test]

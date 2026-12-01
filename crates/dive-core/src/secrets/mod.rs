@@ -114,18 +114,31 @@ impl SecretSource for ChainedSource {
     }
 
     fn resolve_in(&self, name: &str, project: Option<&str>) -> Option<Resolved> {
-        let mut empty = None;
-        for source in &self.sources {
-            match source.resolve_in(name, project) {
-                Some(found) if !found.value.is_empty() => return Some(found),
-                Some(found) => {
-                    empty.get_or_insert(found);
-                }
-                None => {}
-            }
-        }
-        empty
+        first_set(
+            self.sources
+                .iter()
+                .map(|source| source.resolve_in(name, project)),
+        )
     }
+
+    fn resolve_isolated(&self, name: &str, project: Option<&str>) -> Option<Resolved> {
+        first_set(
+            self.sources
+                .iter()
+                .map(|source| source.resolve_isolated(name, project)),
+        )
+    }
+}
+
+fn first_set(found: impl Iterator<Item = Option<Resolved>>) -> Option<Resolved> {
+    let mut empty = None;
+    for found in found.flatten() {
+        if !found.value.is_empty() {
+            return Some(found);
+        }
+        empty.get_or_insert(found);
+    }
+    empty
 }
 
 pub fn system() -> ChainedSource {
@@ -165,6 +178,25 @@ pub fn store_resolve_in(
     project
         .and_then(|id| found(Some(id)))
         .or_else(|| found(None))
+        .map(|value| Resolved {
+            value,
+            source: Origin::Store,
+        })
+}
+
+pub fn store_resolve_isolated(
+    store: &dyn SecretStore,
+    name: &str,
+    project: Option<&str>,
+) -> Option<Resolved> {
+    if !is_secret_name(name) {
+        return None;
+    }
+    store
+        .get_in(name, Some(project?))
+        .ok()
+        .flatten()
+        .filter(|value| !value.is_empty())
         .map(|value| Resolved {
             value,
             source: Origin::Store,

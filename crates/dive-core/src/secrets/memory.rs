@@ -1,5 +1,6 @@
 use super::{
-    store_account, store_resolve_in, Origin, Resolved, SecretSource, SecretStore, StoreError,
+    store_account, store_resolve_in, store_resolve_isolated, Origin, Resolved, SecretSource,
+    SecretStore, StoreError,
 };
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -122,6 +123,13 @@ impl SecretSource for MemorySecrets {
                 value,
                 source: Origin::Env,
             }),
+        }
+    }
+
+    fn resolve_isolated(&self, name: &str, project: Option<&str>) -> Option<Resolved> {
+        match self.source {
+            Origin::Store => store_resolve_isolated(self, name, project),
+            Origin::Env => self.resolve_in(name, project),
         }
     }
 }

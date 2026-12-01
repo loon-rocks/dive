@@ -30,6 +30,10 @@ pub trait SecretSource: Send + Sync + fmt::Debug {
     fn resolve_in(&self, name: &str, _project: Option<&str>) -> Option<Resolved> {
         self.resolve(name)
     }
+
+    fn resolve_isolated(&self, _name: &str, _project: Option<&str>) -> Option<Resolved> {
+        None
+    }
 }
 
 impl<T: SecretSource + ?Sized> SecretSource for &T {
@@ -39,6 +43,10 @@ impl<T: SecretSource + ?Sized> SecretSource for &T {
 
     fn resolve_in(&self, name: &str, project: Option<&str>) -> Option<Resolved> {
         (**self).resolve_in(name, project)
+    }
+
+    fn resolve_isolated(&self, name: &str, project: Option<&str>) -> Option<Resolved> {
+        (**self).resolve_isolated(name, project)
     }
 }
 
@@ -50,6 +58,10 @@ impl<T: SecretSource + ?Sized> SecretSource for Arc<T> {
     fn resolve_in(&self, name: &str, project: Option<&str>) -> Option<Resolved> {
         (**self).resolve_in(name, project)
     }
+
+    fn resolve_isolated(&self, name: &str, project: Option<&str>) -> Option<Resolved> {
+        (**self).resolve_isolated(name, project)
+    }
 }
 
 impl<T: SecretSource + ?Sized> SecretSource for Box<T> {
@@ -60,32 +72,59 @@ impl<T: SecretSource + ?Sized> SecretSource for Box<T> {
     fn resolve_in(&self, name: &str, project: Option<&str>) -> Option<Resolved> {
         (**self).resolve_in(name, project)
     }
+
+    fn resolve_isolated(&self, name: &str, project: Option<&str>) -> Option<Resolved> {
+        (**self).resolve_isolated(name, project)
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct InProject<S> {
     inner: S,
     project: Option<String>,
+    isolated: bool,
 }
 
 impl<S: SecretSource> InProject<S> {
     pub fn new(inner: S, project: Option<String>) -> Self {
-        Self { inner, project }
+        Self {
+            inner,
+            project,
+            isolated: false,
+        }
+    }
+
+    pub fn isolated(mut self, isolated: bool) -> Self {
+        self.isolated = isolated;
+        self
     }
 
     pub fn project(&self) -> Option<&str> {
         self.project.as_deref()
     }
+
+    pub fn is_isolated(&self) -> bool {
+        self.isolated
+    }
 }
 
 impl<S: SecretSource> SecretSource for InProject<S> {
     fn resolve(&self, name: &str) -> Option<Resolved> {
-        self.inner.resolve_in(name, self.project.as_deref())
+        self.resolve_in(name, None)
     }
 
     fn resolve_in(&self, name: &str, project: Option<&str>) -> Option<Resolved> {
+        let project = project.or(self.project.as_deref());
+        if self.isolated {
+            self.inner.resolve_isolated(name, project)
+        } else {
+            self.inner.resolve_in(name, project)
+        }
+    }
+
+    fn resolve_isolated(&self, name: &str, project: Option<&str>) -> Option<Resolved> {
         self.inner
-            .resolve_in(name, project.or(self.project.as_deref()))
+            .resolve_isolated(name, project.or(self.project.as_deref()))
     }
 }
 
@@ -112,6 +151,10 @@ impl SecretSource for EnvSource {
             value,
             source: Origin::Env,
         })
+    }
+
+    fn resolve_isolated(&self, name: &str, _project: Option<&str>) -> Option<Resolved> {
+        self.resolve(name)
     }
 }
 

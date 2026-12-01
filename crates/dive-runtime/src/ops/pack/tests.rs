@@ -170,3 +170,30 @@ fn remote_columns_flatten_into_the_row() {
         "example\tproject\tv1.2.0\tremote unreachable\tlocal edits\n"
     );
 }
+
+#[test]
+fn an_isolated_project_neither_lists_nor_targets_the_global_layer() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(dir.path());
+    crate::ops::config::set_isolated(&workspace, true).unwrap();
+    let layers = listed_layers(&workspace, &LayerChoice::default()).unwrap();
+    assert!(layers.iter().all(|layer| layer.kind == LayerKind::Project));
+    let error = target(
+        &workspace,
+        &LayerChoice {
+            global: true,
+            dir: None,
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("isolated"), "{error}");
+    let error = target(
+        &workspace,
+        &LayerChoice {
+            global: false,
+            dir: Some(global_dir()),
+        },
+    );
+    assert!(!global_dir().is_dir() || error.unwrap_err().to_string().contains("isolated"));
+}

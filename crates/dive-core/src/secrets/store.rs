@@ -1,6 +1,6 @@
 use super::{
-    sign_in_account, store_account, store_resolve_in, Resolved, SecretSource, SecretStore,
-    SignInStore, StoreError, SIGN_IN_SERVICE,
+    sign_in_account, store_account, store_resolve_in, store_resolve_isolated, Resolved,
+    SecretSource, SecretStore, SignInStore, StoreError, SIGN_IN_SERVICE,
 };
 
 pub const SERVICE: &str = "dive";
@@ -145,6 +145,10 @@ impl SecretSource for CredentialStore {
 
     fn resolve_in(&self, name: &str, project: Option<&str>) -> Option<Resolved> {
         store_resolve_in(self, name, project)
+    }
+
+    fn resolve_isolated(&self, name: &str, project: Option<&str>) -> Option<Resolved> {
+        store_resolve_isolated(self, name, project)
     }
 }
 

@@ -69,21 +69,35 @@ impl Saved {
     }
 }
 
+pub const ISOLATED_GLOBAL_SIGN_IN: &str =
+    "this project is isolated, so it never uses sign-ins shared by every project; sign in for this project instead";
+
 #[derive(Clone)]
 pub struct SignIns {
     store: Arc<dyn SignInStore>,
     project: Option<String>,
+    isolated: bool,
 }
 
 impl SignIns {
     pub fn new(store: Arc<dyn SignInStore>, project: Option<String>) -> Self {
-        Self { store, project }
+        Self {
+            store,
+            project,
+            isolated: false,
+        }
+    }
+
+    pub fn isolated(mut self, isolated: bool) -> Self {
+        self.isolated = isolated;
+        self
     }
 
     pub fn for_project(&self, project: Option<String>) -> Self {
         Self {
             store: self.store.clone(),
             project,
+            isolated: self.isolated,
         }
     }
 
@@ -105,6 +119,9 @@ impl SignIns {
         cancelled: impl Future<Output = ()>,
     ) -> Result<SignIn> {
         self.store.available()?;
+        if self.isolated && scope == SignInScope::Global {
+            anyhow::bail!(ISOLATED_GLOBAL_SIGN_IN);
+        }
         let project = self.target(scope)?.map(str::to_string);
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -238,6 +255,9 @@ impl SignIns {
             if let Some(saved) = self.read(url, Some(project))? {
                 return Ok(Some((SignInScope::Project, saved)));
             }
+        }
+        if self.isolated {
+            return Ok(None);
         }
         Ok(self
             .read(url, None)?
@@ -540,6 +560,36 @@ mod tests {
         );
         assert!(in_project.sign_out(URL, SignInScope::Project).unwrap());
         assert_eq!(in_project.status(URL).unwrap().unwrap().signed_in_at, 10);
+    }
+
+    #[tokio::test]
+    async fn an_isolated_project_never_uses_or_makes_a_global_sign_in() {
+        let store = Arc::new(MemorySignIns::new());
+        store.save(URL, None, &saved(10, &["read"])).unwrap();
+        let isolated = SignIns::new(store.clone(), Some("acme".to_string())).isolated(true);
+        assert_eq!(isolated.status(URL).unwrap(), None);
+        assert!(isolated.client(URL, None).await.unwrap().is_none());
+        assert_eq!(isolated.for_project(None).status(URL).unwrap(), None);
+        let error = isolated
+            .sign_in(
+                "demo",
+                URL,
+                None,
+                SignInScope::Global,
+                |_| {},
+                std::future::pending(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("isolated"), "{error}");
+        store
+            .save(URL, Some("acme"), &saved(20, &["read"]))
+            .unwrap();
+        assert_eq!(
+            isolated.status(URL).unwrap().unwrap().scope,
+            SignInScope::Project
+        );
+        assert!(isolated.sign_out(URL, SignInScope::Global).unwrap());
     }
 
     #[test]

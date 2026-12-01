@@ -100,6 +100,14 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 }
 
 pub fn target(workspace: &Workspace, choice: &LayerChoice) -> Result<Layer> {
+    let names_global = choice.global
+        || choice
+            .dir
+            .as_deref()
+            .is_some_and(|dir| same_dir(dir, &global_dir()));
+    if names_global {
+        workspace.refuse_global_write()?;
+    }
     if choice.global {
         let dir = global_dir();
         if !dir.is_dir() {
@@ -144,7 +152,7 @@ pub fn listed_layers(workspace: &Workspace, choice: &LayerChoice) -> Result<Vec<
     }
     let mut layers = Vec::new();
     let global = global_dir();
-    if global.is_dir() {
+    if global.is_dir() && !workspace.is_isolated() {
         layers.push(layer_at(LayerKind::Global, global, " --global".to_string()));
     }
     let project = project_dir(workspace);

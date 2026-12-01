@@ -79,8 +79,7 @@ impl Runtime {
     }
 
     pub fn signing_in_for(self, workspace: &Workspace) -> Self {
-        self.registry
-            .use_sign_ins(system_sign_ins(crate::secrets::project_id(workspace)));
+        self.registry.use_sign_ins(workspace_sign_ins(workspace));
         self
     }
 
@@ -170,9 +169,10 @@ impl Runtime {
                 .map(|(source, _)| source)
                 .collect(),
         )
-        .with_secrets(Arc::new(dive_core::secrets::in_project(
-            self.config.project.id.clone(),
-        )))
+        .with_secrets(Arc::new(
+            dive_core::secrets::in_project(self.config.project.id.clone())
+                .isolated(self.config.project.isolate),
+        ))
         .with_token_origins(self.config.http.token_origins.clone());
         match self.mode() {
             Mode::Local => drafted,
@@ -228,7 +228,7 @@ impl Runtime {
         let registry = Arc::new(
             McpManager::new(loaded.config.mcp.clone())
                 .with_files(files.clone())
-                .with_sign_ins(system_sign_ins(None)),
+                .with_sign_ins(system_sign_ins(None).isolated(loaded.config.project.isolate)),
         );
         let workspace = Workspace::current();
         let mut runtime = Self {
@@ -1116,6 +1116,13 @@ impl Workspace {
         !self.is_global() && dive_config::is_isolated(&self.project_config())
     }
 
+    pub fn refuse_global_write(&self) -> Result<()> {
+        if self.is_isolated() {
+            anyhow::bail!(ISOLATED_GLOBAL_WRITE);
+        }
+        Ok(())
+    }
+
     fn project_config(&self) -> PathBuf {
         dive_config::legacy::project_dir(&self.root).join("config.toml")
     }
@@ -1155,6 +1162,21 @@ fn absolute_root(workspace: &Workspace) -> PathBuf {
     std::path::absolute(workspace.root()).unwrap_or_else(|_| workspace.root().to_path_buf())
 }
 
+#[cfg(test)]
+pub(crate) fn isolated_workspace(dir: &Path) -> Workspace {
+    let project = dive_config::legacy::project_dir(dir);
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("config.toml"),
+        format!(
+            "version = {}\n[project]\nisolate = true\n",
+            dive_config::CONFIG_FORMAT
+        ),
+    )
+    .unwrap();
+    Workspace::new(dir)
+}
+
 pub fn global_config_dir() -> PathBuf {
     dive_config::expand_tilde(&dive_config::global_config_path())
         .parent()
@@ -1166,11 +1188,17 @@ pub fn is_global_dir(dir: &Path) -> bool {
     dive_config::is_global_dir(dir)
 }
 
+pub const ISOLATED_GLOBAL_WRITE: &str = "this project is isolated, so it neither reads nor changes ~/.config/dive; run this from outside the project to change the global config";
+
 pub fn system_sign_ins(project: Option<String>) -> dive_mcp::SignIns {
     dive_mcp::SignIns::new(
         Arc::new(dive_core::secrets::CredentialStore::system()),
         project,
     )
+}
+
+pub fn workspace_sign_ins(workspace: &Workspace) -> dive_mcp::SignIns {
+    system_sign_ins(crate::secrets::project_id(workspace)).isolated(workspace.is_isolated())
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

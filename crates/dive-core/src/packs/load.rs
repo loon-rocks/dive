@@ -122,7 +122,12 @@ pub fn inspect_pack(
         .parent()
         .and_then(Path::parent)
         .map(|layer| layer.join("config.toml"));
-    let config_paths: Vec<PathBuf> = std::iter::once(dive_config::global_config_path())
+    let isolated = layer_config
+        .as_deref()
+        .is_some_and(dive_config::is_isolated);
+    let config_paths: Vec<PathBuf> = (!isolated)
+        .then(dive_config::global_config_path)
+        .into_iter()
         .chain(layer_config)
         .collect();
     let machine = Machine::current().with_stored(
@@ -130,7 +135,8 @@ pub fn inspect_pack(
         &crate::secrets::InProject::new(
             crate::secrets::CredentialStore::system(),
             dive_config::project_id(&config_paths),
-        ),
+        )
+        .isolated(isolated),
     );
     let evaluation = evaluate(&manifest.requires, &machine);
     problems.extend(evaluation.refused);

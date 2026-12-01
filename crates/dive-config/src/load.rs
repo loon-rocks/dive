@@ -162,7 +162,7 @@ fn load_layers(
     }
 
     let project = project_id_of(&merged)?;
-    let secrets = crate::secrets::InProject::new(secrets, project);
+    let secrets = crate::secrets::InProject::new(secrets, project).isolated(isolates(&merged));
     let mut missing = Vec::new();
     let expanded = expand_env_in_value(toml::Value::Table(merged), "", &secrets, &mut missing)
         .context("expanding ${VAR} references in config")?;
