@@ -8,7 +8,7 @@
 # dropped it, and every target environment ships it anyway.
 [tools]
 rust = { version = "1.94", components = "rustfmt,clippy" }
-"ubi:orhun/git-cliff" = "latest"
+"github:orhun/git-cliff" = "latest"
 "cargo:cargo-sweep" = "0.8.0"
 
 [tasks.build]
