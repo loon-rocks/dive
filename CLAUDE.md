@@ -14,6 +14,7 @@ Tooling is managed by mise; plain `cargo` works, including rust-analyzer.
 mise run build          # cargo build
 mise run test           # all workspace tests
 mise run lint           # fmt --check + clippy -D warnings (run before committing)
+mise run review         # the review engine over the worktree, against main
 mise run run -- <args>  # run the CLI
 mise run install        # release build onto PATH; on macOS, re-signed with $DIVE_DEV_SIGN_IDENTITY when set (local dev only, so Keychain "Always allow" survives rebuilds; never used by CI or releases)
 mise run release:patch  # prepare a release for review (also :minor / :major); release:publish ships it — see RELEASING.md
@@ -77,4 +78,4 @@ CI (`.github/workflows/ci.yaml`) runs lint + tests on ubuntu-24.04 and macos-15 
 
 Always use worktrees for any coding work. Never make changes directly on the main branch. When spawning subagents, set `isolation: worktree` in their frontmatter.
 
-Before finalizing work in a worktree, run the review engine over it and address any blocker or likely-bug findings: stage new files (`git add -N .`), then `dive plan run dive_review_core --input base=main` — it reviews the working tree against the merge-base with main and prints structured findings as JSON.
+Before finalizing work in a worktree, run the review engine over it and address any blocker or likely-bug findings: `mise run review` (stages new files with `git add -N .`, then runs the installed `dive plan run dive_review_core --input base=main`; `mise run review <branch>` for another base) — it reviews the working tree against the merge-base with main and prints structured findings as JSON.

@@ -47,6 +47,11 @@ run = "scripts/clean-target.sh"
 description = "Run the dive binary (pass args after --)"
 run = "cargo run -p dive-cli --"
 
+[tasks.review]
+description = "Review the working tree against the merge-base with a branch (default main) with the installed dive's dive_review_core plan, staging new files first; prints findings as JSON"
+usage = 'arg "[base]" default="main"'
+run = "git add -N . && dive plan run dive_review_core --input base=${usage_base}"
+
 [tasks.release]
 description = "Build the release binary"
 run = "cargo build --release"
