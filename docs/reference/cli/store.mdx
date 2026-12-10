@@ -1,0 +1,23 @@
+---
+title: "dive store"
+sidebarTitle: "dive store"
+description: "Manage the runtime-state store"
+playground: "none"
+keywords: ["dive store"]
+---
+
+## Available commands
+
+- [`dive store migrate`](/reference/cli/store/migrate): Bring a Postgres store's schema up to the one this Dive needs
+
+## Global options
+
+<ParamField query="-v, --verbose" type="integer">
+  Increase log verbosity (-v info, -vv debug, -vvv trace)
+</ParamField>
+
+<ParamField query="--identity" type="string">
+  Act as this [identities] entry: runs get a run token minted for its tenant and user, which http tools send to the app
+
+  Format: `IDENTITY`.
+</ParamField>

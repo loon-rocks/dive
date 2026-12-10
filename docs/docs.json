@@ -181,6 +181,7 @@
             "root": "serve/overview",
             "pages": [
               "serve/run-tokens",
+              "serve/postgres",
               "serve/api"
             ]
           },
@@ -427,7 +428,7 @@
   },
   "variables": {
     "release_version": "v0.21.0",
-    "config_file_version": "9",
+    "config_file_version": "10",
     "plan_file_version": "3",
     "tool_file_version": "5",
     "agent_file_version": "2",

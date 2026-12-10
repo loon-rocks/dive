@@ -13,5 +13,6 @@ pub mod remove_cmd;
 pub mod secret_cmd;
 pub mod session_cmd;
 pub mod shape_cmd;
+pub mod store_cmd;
 pub mod tool_cmd;
 pub mod version_cmd;

@@ -1,0 +1,220 @@
+#[path = "common/pg.rs"]
+mod pg;
+
+use dive_core::run::Identity;
+use dive_core::store::{
+    EntryBody, NewSession, RunStarted, RunStatus, SessionKind, StartError, StartRun, Store,
+};
+use dive_store::{PgSettings, PgStore, POSTGRES_SCHEMA};
+use serde_json::json;
+use std::sync::Arc;
+
+fn ada() -> Identity {
+    Identity {
+        user: "ada".into(),
+        tenant: "local".into(),
+        deployment: "serve".into(),
+        environment: "production".into(),
+    }
+}
+
+fn start(run: &str, session: &str, holder: &str, kind: SessionKind) -> StartRun {
+    StartRun {
+        run_id: run.to_string(),
+        session: session.to_string(),
+        kind,
+        holder: holder.to_string(),
+        token_expires_at: None,
+        started: RunStarted {
+            input: json!({}),
+            identity: ada(),
+            trace_id: None,
+            plan: None,
+            synthetic: false,
+        },
+    }
+}
+
+async fn migrated() -> Option<(PgSettings, Arc<PgStore>)> {
+    let settings = pg::fresh_schema().await?;
+    let store = PgStore::open(&settings).unwrap();
+    store.migrate().await.unwrap();
+    Some((settings, Arc::new(store)))
+}
+
+async fn session(store: &PgStore) -> String {
+    store
+        .create_session(NewSession::chat("t", "chat", &ada()))
+        .await
+        .unwrap()
+        .id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn twenty_concurrent_starts_on_one_session_give_one_lease() {
+    let Some((settings, _)) = migrated().await else {
+        return;
+    };
+    let stores: Vec<Arc<PgStore>> = (0..4)
+        .map(|_| Arc::new(PgStore::open(&settings).unwrap()))
+        .collect();
+    let id = session(&stores[0]).await;
+    let starts = (0..20).map(|n| {
+        let store = stores[n % stores.len()].clone();
+        let id = id.clone();
+        tokio::spawn(async move {
+            store
+                .start_run(start(
+                    &format!("run-{n}"),
+                    &id,
+                    &format!("pod-{n}"),
+                    SessionKind::Chat,
+                ))
+                .await
+        })
+    });
+    let results = futures::future::join_all(starts).await;
+    let leases = results
+        .iter()
+        .filter(|r| r.as_ref().unwrap().is_ok())
+        .count();
+    let busy = results
+        .iter()
+        .filter(|r| matches!(r.as_ref().unwrap(), Err(StartError::Busy { .. })))
+        .count();
+    assert_eq!((leases, busy), (1, 19));
+    let entries = stores[0].load_entries(&id, None).await.unwrap();
+    assert_eq!(entries.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writers_racing_a_reused_run_id_make_one_run() {
+    let Some((settings, store)) = migrated().await else {
+        return;
+    };
+    let mut sessions = Vec::new();
+    for _ in 0..4 {
+        sessions.push(session(&store).await);
+    }
+    let starts = sessions.iter().enumerate().map(|(n, id)| {
+        let store = Arc::new(PgStore::open(&settings).unwrap());
+        let id = id.clone();
+        tokio::spawn(async move {
+            store
+                .start_run(start(
+                    "run-shared",
+                    &id,
+                    &format!("pod-{n}"),
+                    SessionKind::Chat,
+                ))
+                .await
+        })
+    });
+    let results = futures::future::join_all(starts).await;
+    let won: Vec<_> = results
+        .iter()
+        .filter_map(|r| r.as_ref().unwrap().as_ref().ok())
+        .collect();
+    assert_eq!(won.len(), 1);
+    for result in &results {
+        if let Err(StartError::Duplicate { run, session }) = result.as_ref().unwrap() {
+            assert_eq!(run, "run-shared");
+            assert_eq!(session, &won[0].session);
+        }
+    }
+    let run = store.get_run("run-shared").await.unwrap().unwrap();
+    assert_eq!(run.session, won[0].session);
+    for id in sessions.iter().filter(|id| **id != won[0].session) {
+        let meta = store.get_session(id).await.unwrap().unwrap();
+        assert_eq!(meta.active_run, None);
+        assert!(store.load_entries(id, None).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_expires_by_the_database_clock_and_two_reapers_take_it_once() {
+    let Some((settings, _)) = migrated().await else {
+        return;
+    };
+    let long_ago = PgStore::open(&settings)
+        .unwrap()
+        .with_clock(Arc::new(|| 1_000_000));
+    let id = session(&long_ago).await;
+    long_ago
+        .start_run(start("run-old", &id, "gone", SessionKind::Plan))
+        .await
+        .unwrap();
+    let one = Arc::new(PgStore::open(&settings).unwrap());
+    let two = Arc::new(PgStore::open(&settings).unwrap());
+    let (a, b) = tokio::join!(one.reap_expired(10), two.reap_expired(10));
+    let reaped: Vec<_> = a.unwrap().into_iter().chain(b.unwrap()).collect();
+    assert_eq!(reaped.len(), 1);
+    assert_eq!(reaped[0].status, RunStatus::Interrupted);
+    let entries = one.load_entries(&id, None).await.unwrap();
+    let ends = entries
+        .iter()
+        .filter(|entry| matches!(entry.body, EntryBody::RunEnded(_)))
+        .count();
+    assert_eq!(ends, 1);
+    assert!(one.reap_expired(10).await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_lease_is_not_reaped_by_the_database_clock() {
+    let Some((_, store)) = migrated().await else {
+        return;
+    };
+    let id = session(&store).await;
+    store
+        .start_run(start("run-live", &id, "pod", SessionKind::Chat))
+        .await
+        .unwrap();
+    assert!(store.reap_expired(10).await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_processes_migrating_at_once_apply_each_migration_once() {
+    let Some(settings) = pg::fresh_schema().await else {
+        return;
+    };
+    let one = PgStore::open(&settings).unwrap();
+    let two = PgStore::open(&settings).unwrap();
+    let (a, b) = tokio::join!(one.migrate(), two.migrate());
+    a.unwrap();
+    b.unwrap();
+    session(&one).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unmigrated_or_newer_database_is_refused_naming_the_versions() {
+    let Some(settings) = pg::fresh_schema().await else {
+        return;
+    };
+    let store = PgStore::open(&settings).unwrap();
+    let err = store.check().await.unwrap_err().to_string();
+    assert!(err.contains("no Dive schema"), "{err}");
+    assert!(err.contains("dive store migrate"), "{err}");
+
+    store.migrate().await.unwrap();
+    let admin = sqlx::PgPool::connect_with(
+        settings
+            .url
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .unwrap()
+            .options([("search_path", settings.schema.as_deref().unwrap())]),
+    )
+    .await
+    .unwrap();
+    sqlx::query("insert into _sqlx_migrations (version, description, success, checksum, execution_time) values (99, 'future', true, '\\x00', 0)")
+        .execute(&admin)
+        .await
+        .unwrap();
+    let fresh = PgStore::open(&settings).unwrap();
+    let err = fresh
+        .create_session(NewSession::chat("t", "chat", &ada()))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("schema 99"), "{err}");
+    assert!(err.contains(&format!("({POSTGRES_SCHEMA})")), "{err}");
+}

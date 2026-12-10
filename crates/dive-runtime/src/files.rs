@@ -40,6 +40,10 @@ pub(crate) fn open(
             ObjectFiles::local(&dive_store::files_dir(&data_dir))
         }
         (None, dive_config::StorageBackend::Memory) => ObjectFiles::memory(),
+        (None, dive_config::StorageBackend::Postgres) => Err(FileError(
+            "[storage].backend is postgres, which keeps no files; set [storage.files] to s3 or file"
+                .to_string(),
+        )),
     };
     match opened {
         Ok(files) => Arc::new(files),

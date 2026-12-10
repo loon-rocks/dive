@@ -108,6 +108,7 @@ async fn dispatch(command: Command, verbose: u8) -> Result<()> {
         Command::Session { command } => commands::session_cmd::run(command).await,
         Command::Secret { command } => commands::secret_cmd::run(command),
         Command::Shape { command } => commands::shape_cmd::run(command).await,
+        Command::Store { command } => commands::store_cmd::run(command).await,
         Command::Plan { command } => commands::plan_cmd::run(command).await,
         Command::Workbench { command } => workbench::run(command, verbose).await,
         Command::Version { json } => commands::version_cmd::run(json),

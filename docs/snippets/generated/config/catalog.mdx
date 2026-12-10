@@ -1,0 +1,13 @@
+<ParamField body="catalog" type="object">
+  Where `dive serve` keeps each tenant's own plans, agents and tools, which its agents save during runs. See [Tenant catalog](/serve/catalog).
+</ParamField>
+
+<ParamField body="catalog.backend" type="enum<string>" default="none">
+  `none` refuses saves in `dive serve`. `postgres` keeps definitions in the `[storage]` database and needs `storage.backend = "postgres"`. `memory` keeps nothing between runs.
+
+  Available options: `none`, `memory`, `postgres`
+</ParamField>
+
+<ParamField body="catalog.tool_kinds" type="enum<string>[]">
+  The tool kinds tenants may save. Omitted means every kind. Checked when a tool is saved and again when a run loads it.
+</ParamField>

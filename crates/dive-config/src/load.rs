@@ -453,6 +453,13 @@ fn distribute_missing_env(config: &mut Config, missing: Vec<(String, String)>) -
                 .mcp
                 .get_mut(name)
                 .map(|server| (&mut server.missing_env, field)),
+            (Some("storage"), Some("url"), None) => {
+                config.storage.missing_env.push(crate::model::MissingEnv {
+                    field: "url".to_string(),
+                    var,
+                });
+                continue;
+            }
             (Some("storage"), Some("files"), Some(field)) => {
                 if let Some(files) = config.storage.files.as_mut() {
                     files.missing_env.push(crate::model::MissingEnv {

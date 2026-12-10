@@ -26,6 +26,8 @@ pub struct Config {
     #[serde(default)]
     pub storage: StorageConfig,
     #[serde(default)]
+    pub catalog: CatalogConfig,
+    #[serde(default)]
     pub user: UserConfig,
     #[serde(default)]
     pub project: ProjectConfig,
@@ -356,14 +358,61 @@ impl TelemetryConfig {
 
 /// Runtime-state storage. Defaults to plain files under `data_dir`, so a
 /// fresh install needs zero configuration; `memory` runs ephemeral (CI
-/// jobs, tests). Centralized backends (postgres/remote) slot in behind the
-/// same trait.
+/// jobs, tests); `postgres` shares one database between processes.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct StorageConfig {
     pub backend: StorageBackend,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<FilesConfig>,
+    #[serde(skip)]
+    pub missing_env: Vec<MissingEnv>,
+}
+
+impl StorageConfig {
+    pub const DEFAULT_MAX_CONNECTIONS: u32 = 10;
+
+    pub fn max_connections(&self) -> u32 {
+        self.max_connections
+            .unwrap_or(Self::DEFAULT_MAX_CONNECTIONS)
+    }
+}
+
+/// The tenant catalog: plans, agents and tools that a deployment's tenants
+/// save at run time, kept beside the shared `.dive/` definitions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct CatalogConfig {
+    pub backend: CatalogBackend,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_kinds: Option<Vec<String>>,
+}
+
+impl CatalogConfig {
+    pub const TOOL_KINDS: &'static [&'static str] =
+        &["exec", "prompt", "reshape", "image", "http", "decision"];
+
+    pub fn allows_tool_kind(&self, kind: &str) -> bool {
+        match &self.tool_kinds {
+            Some(kinds) => kinds.iter().any(|allowed| allowed == kind),
+            None => true,
+        }
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogBackend {
+    #[default]
+    None,
+    Memory,
+    Postgres,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -414,6 +463,7 @@ pub enum StorageBackend {
     #[default]
     File,
     Memory,
+    Postgres,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]

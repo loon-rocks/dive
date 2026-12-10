@@ -1,0 +1,652 @@
+use crate::session::{self as ops, Clock};
+use dive_core::store::{
+    check_batch, messages_in, Attachment, CancelOutcome, Entry, FenceError, Lease, NewSession,
+    Page, Reaped, Renewal, RunEnded, RunMeta, SessionFilter, SessionMeta, SessionPage, Span,
+    StartError, StartRun, Store, StoreError, ToolShape,
+};
+use serde_json::Value;
+use sqlx::migrate::Migrator;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{PgPool, Postgres, QueryBuilder, Row, Transaction};
+use std::str::FromStr;
+use tokio::sync::OnceCell;
+
+static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
+pub const POSTGRES_SCHEMA: i64 = 1;
+
+type Tx = Transaction<'static, Postgres>;
+
+pub struct PgStore {
+    pool: PgPool,
+    clock: Option<Clock>,
+    checked: OnceCell<Result<(), String>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PgSettings {
+    pub url: String,
+    pub max_connections: u32,
+    pub schema: Option<String>,
+}
+
+impl PgSettings {
+    pub fn new(url: &str) -> Self {
+        Self {
+            url: url.to_string(),
+            max_connections: 10,
+            schema: None,
+        }
+    }
+
+    fn options(&self) -> Result<PgConnectOptions, StoreError> {
+        let options = PgConnectOptions::from_str(&self.url)
+            .map_err(|e| StoreError(format!("invalid postgres url: {e}")))?;
+        Ok(match &self.schema {
+            Some(schema) => options.options([("search_path", schema.as_str())]),
+            None => options,
+        })
+    }
+}
+
+fn db(error: sqlx::Error) -> StoreError {
+    StoreError(format!("postgres: {error}"))
+}
+
+fn json(error: serde_json::Error) -> StoreError {
+    StoreError(format!("postgres row: {error}"))
+}
+
+fn no_session(id: &str) -> StoreError {
+    StoreError(format!("no session {id}"))
+}
+
+fn no_run(id: &str) -> StoreError {
+    StoreError(format!("no run {id}"))
+}
+
+fn bound(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+impl PgStore {
+    pub fn open(settings: &PgSettings) -> Result<Self, StoreError> {
+        let pool = PgPoolOptions::new()
+            .max_connections(settings.max_connections.max(1))
+            .connect_lazy_with(settings.options()?);
+        Ok(Self {
+            pool,
+            clock: None,
+            checked: OnceCell::new(),
+        })
+    }
+
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    pub async fn migrate(&self) -> Result<(), StoreError> {
+        MIGRATOR
+            .run(&self.pool)
+            .await
+            .map_err(|e| StoreError(format!("postgres migration failed: {e}")))?;
+        self.check().await
+    }
+
+    pub async fn check(&self) -> Result<(), StoreError> {
+        let found: Option<i64> =
+            sqlx::query_scalar("select max(version) from _sqlx_migrations where success")
+                .fetch_one(&self.pool)
+                .await
+                .or_else(|e| match &e {
+                    sqlx::Error::Database(inner) if inner.code().as_deref() == Some("42P01") => {
+                        Ok(None)
+                    }
+                    _ => Err(e),
+                })
+                .map_err(db)?;
+        match found {
+            Some(POSTGRES_SCHEMA) => Ok(()),
+            None => Err(StoreError(format!(
+                "the postgres database has no Dive schema; run `dive store migrate` or start `dive serve`, which migrate to schema {POSTGRES_SCHEMA}"
+            ))),
+            Some(found) if found < POSTGRES_SCHEMA => Err(StoreError(format!(
+                "the postgres database is at Dive schema {found} and this Dive needs {POSTGRES_SCHEMA}; run `dive store migrate`"
+            ))),
+            Some(found) => Err(StoreError(format!(
+                "the postgres database is at Dive schema {found}, newer than this Dive reads ({POSTGRES_SCHEMA}); upgrade Dive"
+            ))),
+        }
+    }
+
+    async fn ready(&self) -> Result<(), StoreError> {
+        self.checked
+            .get_or_init(|| async { self.check().await.map_err(|e| e.0) })
+            .await
+            .clone()
+            .map_err(StoreError)
+    }
+
+    async fn begin(&self) -> Result<Tx, StoreError> {
+        self.ready().await?;
+        self.pool.begin().await.map_err(db)
+    }
+
+    async fn now(&self, tx: &mut Tx) -> Result<i64, StoreError> {
+        if let Some(clock) = &self.clock {
+            return Ok(clock());
+        }
+        sqlx::query_scalar("select (extract(epoch from clock_timestamp()) * 1000)::bigint")
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db)
+    }
+}
+
+async fn session_for(tx: &mut Tx, id: &str, lock: &str) -> Result<Option<SessionMeta>, StoreError> {
+    let row: Option<Value> = sqlx::query_scalar(&format!(
+        "select meta from sessions where id = $1 for {lock}"
+    ))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
+    row.map(|meta| serde_json::from_value(meta).map_err(json))
+        .transpose()
+}
+
+async fn run_in(tx: &mut Tx, id: &str) -> Result<Option<RunMeta>, StoreError> {
+    let row: Option<Value> = sqlx::query_scalar("select meta from runs where id = $1")
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)?;
+    row.map(|meta| serde_json::from_value(meta).map_err(json))
+        .transpose()
+}
+
+async fn last_seq(tx: &mut Tx, session: &str) -> Result<u64, StoreError> {
+    let last: Option<i64> =
+        sqlx::query_scalar("select max(seq) from entries where session_id = $1")
+            .bind(session)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db)?;
+    Ok(last.unwrap_or(0) as u64)
+}
+
+async fn messages_of(tx: &mut Tx, run: &str) -> Result<u64, StoreError> {
+    let count: i64 =
+        sqlx::query_scalar("select count(*) from entries where run_id = $1 and message")
+            .bind(run)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db)?;
+    Ok(count as u64)
+}
+
+fn kind_text(meta: &SessionMeta) -> Result<String, StoreError> {
+    match serde_json::to_value(meta.kind).map_err(json)? {
+        Value::String(kind) => Ok(kind),
+        other => Ok(other.to_string()),
+    }
+}
+
+async fn insert_session(tx: &mut Tx, meta: &SessionMeta) -> Result<(), StoreError> {
+    sqlx::query(
+        "insert into sessions (id, tenant, owner, kind, deployment, environment, project, active_run, lease_holder, lease_expires_at, updated_at, meta) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+    )
+    .bind(&meta.id)
+    .bind(&meta.tenant)
+    .bind(&meta.owner)
+    .bind(kind_text(meta)?)
+    .bind(&meta.deployment)
+    .bind(&meta.environment)
+    .bind(&meta.project)
+    .bind(&meta.active_run)
+    .bind(&meta.lease_holder)
+    .bind(meta.lease_expires_at)
+    .bind(meta.updated_at)
+    .bind(serde_json::to_value(meta).map_err(json)?)
+    .execute(&mut **tx)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+async fn write_session(tx: &mut Tx, meta: &SessionMeta) -> Result<(), StoreError> {
+    sqlx::query(
+        "update sessions set active_run = $2, lease_holder = $3, lease_expires_at = $4, updated_at = $5, meta = $6 where id = $1",
+    )
+    .bind(&meta.id)
+    .bind(&meta.active_run)
+    .bind(&meta.lease_holder)
+    .bind(meta.lease_expires_at)
+    .bind(meta.updated_at)
+    .bind(serde_json::to_value(meta).map_err(json)?)
+    .execute(&mut **tx)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+async fn write_run(tx: &mut Tx, run: &RunMeta) -> Result<(), StoreError> {
+    sqlx::query("update runs set meta = $2 where id = $1")
+        .bind(&run.id)
+        .bind(serde_json::to_value(run).map_err(json)?)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    Ok(())
+}
+
+async fn insert_entries(tx: &mut Tx, session: &str, entries: &[Entry]) -> Result<(), StoreError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let rows = entries
+        .iter()
+        .map(|entry| {
+            Ok((
+                entry.seq as i64,
+                entry.run_id.clone(),
+                messages_in(std::iter::once(entry)) == 1,
+                serde_json::to_value(entry).map_err(json)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    let mut insert = QueryBuilder::<Postgres>::new(
+        "insert into entries (session_id, seq, run_id, message, entry) ",
+    );
+    insert.push_values(rows, |mut row, (seq, run, message, entry)| {
+        row.push_bind(session)
+            .push_bind(seq)
+            .push_bind(run)
+            .push_bind(message)
+            .push_bind(entry);
+    });
+    insert
+        .build()
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| match &e {
+            sqlx::Error::Database(inner) if inner.is_unique_violation() => {
+                StoreError(format!("duplicate seq in session {session}"))
+            }
+            _ => db(e),
+        })?;
+    Ok(())
+}
+
+async fn commit(tx: Tx) -> Result<(), StoreError> {
+    tx.commit().await.map_err(db)
+}
+
+impl PgStore {
+    async fn leased(&self, lease: &Lease) -> Result<(Tx, SessionMeta, RunMeta, i64), FenceError> {
+        let mut tx = self.begin().await?;
+        let now = self.now(&mut tx).await?;
+        let session = session_for(&mut tx, &lease.session, "update")
+            .await?
+            .ok_or(FenceError::LeaseLost)?;
+        let run = run_in(&mut tx, &lease.run)
+            .await?
+            .ok_or(FenceError::LeaseLost)?;
+        ops::fence(&session, lease)?;
+        Ok((tx, session, run, now))
+    }
+
+    async fn existing_run(&self, id: &str) -> Result<Option<String>, StoreError> {
+        self.ready().await?;
+        sqlx::query_scalar("select session_id from runs where id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)
+    }
+}
+
+#[async_trait::async_trait]
+impl Store for PgStore {
+    async fn create_session(&self, new: NewSession) -> Result<SessionMeta, StoreError> {
+        let mut tx = self.begin().await?;
+        let now = self.now(&mut tx).await?;
+        let meta = new.meta(ops::new_session_id(), now);
+        insert_session(&mut tx, &meta).await?;
+        commit(tx).await?;
+        Ok(meta)
+    }
+
+    async fn get_session(&self, id: &str) -> Result<Option<SessionMeta>, StoreError> {
+        self.ready().await?;
+        let row: Option<Value> = sqlx::query_scalar("select meta from sessions where id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?;
+        row.map(|meta| serde_json::from_value(meta).map_err(json))
+            .transpose()
+    }
+
+    async fn list_sessions(
+        &self,
+        filter: &SessionFilter,
+        page: Page,
+    ) -> Result<SessionPage, StoreError> {
+        self.ready().await?;
+        let mut query = QueryBuilder::<Postgres>::new("select meta from sessions where true");
+        let mut text = |column: &str, value: &Option<String>| {
+            if let Some(value) = value {
+                query.push(format!(" and {column} = "));
+                query.push_bind(value.clone());
+            }
+        };
+        text("tenant", &filter.tenant);
+        text("owner", &filter.owner);
+        text("deployment", &filter.deployment);
+        text("environment", &filter.environment);
+        if let Some(kind) = filter.kind {
+            let kind = match serde_json::to_value(kind).map_err(json)? {
+                Value::String(kind) => kind,
+                other => other.to_string(),
+            };
+            query.push(" and kind = ");
+            query.push_bind(kind);
+        }
+        match &filter.project {
+            Some(Some(project)) => {
+                query.push(" and project = ");
+                query.push_bind(project.clone());
+            }
+            Some(None) => {
+                query.push(" and project is null");
+            }
+            None => {}
+        }
+        query.push(" order by updated_at desc, id asc offset ");
+        query.push_bind(bound(page.offset));
+        query.push(" limit ");
+        query.push_bind(bound(page.limit.saturating_add(1)));
+        let rows: Vec<Value> = query
+            .build_query_scalar()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?;
+        let mut sessions = rows
+            .into_iter()
+            .map(|meta| serde_json::from_value(meta).map_err(json))
+            .collect::<Result<Vec<SessionMeta>, _>>()?;
+        let more = sessions.len() > page.limit;
+        sessions.truncate(page.limit);
+        Ok(SessionPage { sessions, more })
+    }
+
+    async fn delete_session(&self, id: &str) -> Result<bool, StoreError> {
+        self.ready().await?;
+        let deleted = sqlx::query("delete from sessions where id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(db)?;
+        Ok(deleted.rows_affected() > 0)
+    }
+
+    async fn set_active_agent(&self, lease: &Lease, agent: &str) -> Result<(), FenceError> {
+        let (mut tx, mut session, _, now) = self.leased(lease).await?;
+        session.active_agent = agent.to_string();
+        session.updated_at = session.updated_at.max(now);
+        write_session(&mut tx, &session).await?;
+        Ok(commit(tx).await?)
+    }
+
+    async fn set_attachments(
+        &self,
+        id: &str,
+        attachments: &[Attachment],
+    ) -> Result<(), StoreError> {
+        let mut tx = self.begin().await?;
+        let now = self.now(&mut tx).await?;
+        let mut session = session_for(&mut tx, id, "update")
+            .await?
+            .ok_or_else(|| no_session(id))?;
+        session.attachments = attachments.to_vec();
+        session.updated_at = session.updated_at.max(now);
+        write_session(&mut tx, &session).await?;
+        commit(tx).await
+    }
+
+    async fn start_run(&self, start: StartRun) -> Result<Lease, StartError> {
+        if let Some(session) = self.existing_run(&start.run_id).await? {
+            return Err(StartError::Duplicate {
+                run: start.run_id.clone(),
+                session,
+            });
+        }
+        let mut tx = self.begin().await?;
+        let now = self.now(&mut tx).await?;
+        let mut session = session_for(&mut tx, &start.session, "update")
+            .await?
+            .ok_or_else(|| no_session(&start.session))?;
+        let last = last_seq(&mut tx, &start.session).await?;
+        let started = ops::start(&mut session, last, &start, now)?;
+        let inserted = sqlx::query(
+            "insert into runs (id, session_id, meta) values ($1, $2, $3) on conflict (id) do nothing",
+        )
+        .bind(&started.run.id)
+        .bind(&started.run.session)
+        .bind(serde_json::to_value(&started.run).map_err(json)?)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        if inserted.rows_affected() == 0 {
+            tx.rollback().await.map_err(db)?;
+            let session = self
+                .existing_run(&start.run_id)
+                .await?
+                .unwrap_or_else(|| start.session.clone());
+            return Err(StartError::Duplicate {
+                run: start.run_id.clone(),
+                session,
+            });
+        }
+        write_session(&mut tx, &session).await?;
+        insert_entries(
+            &mut tx,
+            &start.session,
+            std::slice::from_ref(&started.entry),
+        )
+        .await?;
+        commit(tx).await?;
+        Ok(started.lease)
+    }
+
+    async fn append(&self, lease: &Lease, entries: &[Entry]) -> Result<(), FenceError> {
+        let mut tx = self.begin().await?;
+        let session = session_for(&mut tx, &lease.session, "share")
+            .await?
+            .ok_or(FenceError::LeaseLost)?;
+        ops::fence(&session, lease)?;
+        let last = last_seq(&mut tx, &lease.session).await?;
+        check_batch(lease, last, entries)?;
+        insert_entries(&mut tx, &lease.session, entries).await?;
+        Ok(commit(tx).await?)
+    }
+
+    async fn renew(&self, lease: &Lease) -> Result<Renewal, FenceError> {
+        let (mut tx, mut session, run, now) = self.leased(lease).await?;
+        let renewal = ops::renew(&mut session, &run, lease, now)?;
+        write_session(&mut tx, &session).await?;
+        commit(tx).await?;
+        Ok(renewal)
+    }
+
+    async fn end_run(&self, lease: &Lease, ended: RunEnded) -> Result<(), FenceError> {
+        let (mut tx, mut session, mut run, now) = self.leased(lease).await?;
+        let messages = messages_of(&mut tx, &run.id).await?;
+        let last = last_seq(&mut tx, &lease.session).await?;
+        let entry = ops::finish(&mut session, &mut run, last, messages, ended, now);
+        write_session(&mut tx, &session).await?;
+        write_run(&mut tx, &run).await?;
+        insert_entries(&mut tx, &lease.session, &[entry]).await?;
+        Ok(commit(tx).await?)
+    }
+
+    async fn request_cancel(&self, run: &str, by: &str) -> Result<CancelOutcome, StoreError> {
+        let session_id = self.existing_run(run).await?.ok_or_else(|| no_run(run))?;
+        let mut tx = self.begin().await?;
+        let now = self.now(&mut tx).await?;
+        let mut session = session_for(&mut tx, &session_id, "update")
+            .await?
+            .ok_or_else(|| no_session(&session_id))?;
+        let mut meta = run_in(&mut tx, run).await?.ok_or_else(|| no_run(run))?;
+        let messages = messages_of(&mut tx, run).await?;
+        let last = last_seq(&mut tx, &session_id).await?;
+        let cancel = ops::cancel(&mut session, &mut meta, last, messages, by, now);
+        let outcome = cancel.outcome();
+        match cancel {
+            ops::Cancel::NotRunning => {}
+            ops::Cancel::Flag => write_run(&mut tx, &meta).await?,
+            ops::Cancel::End(entries) => {
+                write_run(&mut tx, &meta).await?;
+                write_session(&mut tx, &session).await?;
+                insert_entries(&mut tx, &session_id, &entries).await?;
+            }
+        }
+        commit(tx).await?;
+        Ok(outcome)
+    }
+
+    async fn reap_expired(&self, limit: usize) -> Result<Vec<Reaped>, StoreError> {
+        let mut tx = self.begin().await?;
+        let now = self.now(&mut tx).await?;
+        let rows = sqlx::query(
+            "select meta from sessions where active_run is not null and lease_holder is not null and (lease_expires_at is null or lease_expires_at <= $1) order by lease_expires_at nulls first, id limit $2 for update skip locked",
+        )
+        .bind(now)
+        .bind(bound(limit))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        let mut reaped = Vec::new();
+        for row in rows {
+            let mut session: SessionMeta =
+                serde_json::from_value(row.try_get("meta").map_err(db)?).map_err(json)?;
+            let Some(run_id) = session.active_run.clone() else {
+                continue;
+            };
+            let Some(mut run) = run_in(&mut tx, &run_id).await? else {
+                continue;
+            };
+            let messages = messages_of(&mut tx, &run_id).await?;
+            let last = last_seq(&mut tx, &session.id).await?;
+            if let Some((entry, done)) = ops::reap(&mut session, &mut run, last, messages, now) {
+                write_session(&mut tx, &session).await?;
+                write_run(&mut tx, &run).await?;
+                insert_entries(&mut tx, &session.id, &[entry]).await?;
+                reaped.push(done);
+            }
+        }
+        commit(tx).await?;
+        Ok(reaped)
+    }
+
+    async fn get_run(&self, id: &str) -> Result<Option<RunMeta>, StoreError> {
+        self.ready().await?;
+        let row: Option<Value> = sqlx::query_scalar("select meta from runs where id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?;
+        row.map(|meta| serde_json::from_value(meta).map_err(json))
+            .transpose()
+    }
+
+    async fn load_entries(
+        &self,
+        session: &str,
+        after: Option<u64>,
+    ) -> Result<Vec<Entry>, StoreError> {
+        self.ready().await?;
+        let rows: Vec<Value> = sqlx::query_scalar(
+            "select entry from entries where session_id = $1 and seq > $2 order by seq",
+        )
+        .bind(session)
+        .bind(after.unwrap_or(0) as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.into_iter()
+            .map(|entry| serde_json::from_value(entry).map_err(json))
+            .collect()
+    }
+
+    async fn append_spans(&self, session: &str, spans: &[Span]) -> Result<(), StoreError> {
+        let mut tx = self.begin().await?;
+        session_for(&mut tx, session, "share")
+            .await?
+            .ok_or_else(|| no_session(session))?;
+        if !spans.is_empty() {
+            let rows = spans
+                .iter()
+                .map(|span| serde_json::to_value(span).map_err(json))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut insert = QueryBuilder::<Postgres>::new("insert into spans (session_id, span) ");
+            insert.push_values(rows, |mut row, span| {
+                row.push_bind(session).push_bind(span);
+            });
+            insert.build().execute(&mut *tx).await.map_err(db)?;
+        }
+        commit(tx).await
+    }
+
+    async fn load_spans(&self, session: &str) -> Result<Vec<Span>, StoreError> {
+        self.ready().await?;
+        let rows: Vec<Value> =
+            sqlx::query_scalar("select span from spans where session_id = $1 order by ord")
+                .bind(session)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db)?;
+        rows.into_iter()
+            .map(|span| serde_json::from_value(span).map_err(json))
+            .collect()
+    }
+
+    async fn record_tool_shape(
+        &self,
+        tool: &str,
+        schema: &Value,
+        example: &Value,
+    ) -> Result<(), StoreError> {
+        self.ready().await?;
+        sqlx::query(
+            "insert into tool_shapes (tool, schema, example, seen_count) values ($1, $2, $3, 1) on conflict (tool) do update set schema = excluded.schema, example = excluded.example, seen_count = tool_shapes.seen_count + 1",
+        )
+        .bind(tool)
+        .bind(schema)
+        .bind(example)
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn tool_shapes(&self) -> Result<Vec<ToolShape>, StoreError> {
+        self.ready().await?;
+        let rows = sqlx::query("select tool, schema, example, seen_count from tool_shapes")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(ToolShape {
+                    tool: row.try_get("tool").map_err(db)?,
+                    schema: row.try_get("schema").map_err(db)?,
+                    example: row.try_get("example").map_err(db)?,
+                    seen_count: row.try_get("seen_count").map_err(db)?,
+                })
+            })
+            .collect()
+    }
+}

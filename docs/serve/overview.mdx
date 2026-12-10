@@ -66,7 +66,7 @@ Every request carries a run token: a JWT your app signs with its private key. Di
 - **After a crash.** A run whose process stopped keeps its lease for 30 seconds. `dive serve` checks for expired leases when it starts and every 10 seconds while it runs, and ends those runs `interrupted`.
 
 <Note>
-  One `dive serve` process per data directory for now. Running several replicas against one store comes with a Postgres store.
+  The default file store serves one `dive serve` process per data directory. To run several replicas, keep sessions and runs in [Postgres](/serve/postgres).
 </Note>
 
 ## Configure a deployment

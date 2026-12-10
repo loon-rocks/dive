@@ -7,11 +7,13 @@ mod file;
 mod layout;
 mod memory;
 mod migrate;
+mod postgres;
 mod recording;
 mod session;
 
 pub use blobs::{cache_dir, files_dir, ObjectFiles, S3Settings, FILES_DIR};
 pub use file::{marker_format, FileStore, STORE_FORMAT, STORE_FORMAT_OLDEST};
 pub use memory::MemoryStore;
+pub use postgres::{PgSettings, PgStore, POSTGRES_SCHEMA};
 pub use recording::RecordingRegistry;
 pub use session::{wall_clock, Clock};

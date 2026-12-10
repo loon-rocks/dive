@@ -1,7 +1,9 @@
+#[path = "common/pg.rs"]
+mod pg;
 #[path = "common/suite.rs"]
 mod suite;
 
-use dive_store::{FileStore, MemoryStore};
+use dive_store::{FileStore, MemoryStore, PgStore};
 use std::sync::Arc;
 use suite::{Handles, Time};
 
@@ -26,6 +28,20 @@ fn file(dir: &tempfile::TempDir) -> Handles {
     }
 }
 
+async fn postgres() -> Option<Handles> {
+    let settings = pg::fresh_schema().await?;
+    let time = Time::new();
+    let one = PgStore::open(&settings).unwrap().with_clock(time.clock());
+    one.migrate().await.unwrap();
+    let two = PgStore::open(&settings).unwrap().with_clock(time.clock());
+    Some(Handles {
+        name: "postgres",
+        one: Arc::new(one),
+        two: Arc::new(two),
+        time,
+    })
+}
+
 macro_rules! on_every_backend {
     ($($case:ident),* $(,)?) => {
         $(
@@ -34,6 +50,9 @@ macro_rules! on_every_backend {
                 suite::$case(&memory()).await;
                 let dir = tempfile::tempdir().unwrap();
                 suite::$case(&file(&dir)).await;
+                if let Some(postgres) = postgres().await {
+                    suite::$case(&postgres).await;
+                }
             }
         )*
     };
