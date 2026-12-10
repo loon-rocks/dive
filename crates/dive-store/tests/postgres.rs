@@ -31,6 +31,7 @@ fn start(run: &str, session: &str, holder: &str, kind: SessionKind) -> StartRun 
             trace_id: None,
             plan: None,
             synthetic: false,
+            catalog: None,
         },
     }
 }

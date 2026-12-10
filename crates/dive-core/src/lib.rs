@@ -4,6 +4,7 @@
 //! and dive-store respectively.
 
 pub mod agent;
+pub mod catalog;
 pub mod context;
 pub mod file_tools;
 pub mod files;

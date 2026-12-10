@@ -1,0 +1,93 @@
+---
+title: "Tenant catalog"
+sidebarTitle: "Tenant catalog"
+description: "Each tenant keeps its own plans, agents and tools beside the deployment's. Its agents save them during runs, your app manages them over HTTP, and every change is a version you can roll back."
+keywords: ["dive serve", "catalog", "tenant", "versions", "rollback", "save_plan", "save_tool", "save_agent"]
+---
+
+A `dive serve` deployment ships its plans, agents and tools in `.dive/`. With a tenant catalog, each tenant also has definitions of its own, kept in the database. The tenant's agents create and change them during runs with the drafting tools, and your app manages them over HTTP. A change takes effect on the tenant's next run, with no redeploy.
+
+## Turn it on
+
+```toml .dive/config.toml
+version = {{config_file_version}}
+
+[storage]
+backend = "postgres"
+url = "${DIVE_POSTGRES_URL}"
+
+[storage.files]
+backend = "s3"
+bucket = "dive-files"
+
+[catalog]
+backend = "postgres"
+tool_kinds = ["exec", "prompt", "reshape", "image", "http", "decision"]
+```
+
+- `backend = "postgres"` keeps the catalog in the [`[storage]` database](/serve/postgres). `memory` keeps it for the life of the process, for tests.
+- `tool_kinds` lists the kinds of tool tenants may save. Leave it out to allow every kind. It's checked when a tool is saved and again whenever a run loads it, so removing `exec` also stops exec tools already saved.
+
+## What a tenant sees
+
+- **Its own definitions and the deployment's.** A run reads the tenant's catalog once, when it starts, and adds the tenant's plans, agents and tools to the deployment's. Another tenant's definitions never reach it.
+- **No shadowing.** A tenant can't save a definition under a name the deployment already uses, in `.dive/`, a pack or Dive's built-ins: the save is refused with `name_taken`. If the deployment later adds that name, the deployment's wins and the tenant's is left out of runs.
+- **Tools are `user__<name>`, plans `plan__<identifier>`, agents `agent__<name>`**, the same names they'd have as files, so a definition moves between a file and the catalog unchanged.
+- **Who can see a definition.** Anyone whose token carries the tenant. Each version records the `sub` that saved it.
+
+## Versions
+
+Every save makes a new version and points the name at it. Versions never change.
+
+- **Rollback.** `PUT /v1/catalog/{kind}/{name}/live` with `{"version": 1}` points the name at an earlier version.
+- **Remove.** `DELETE /v1/catalog/{kind}/{name}` takes the name out of runs. Its versions are kept and can be read or made live again.
+- **Runs are pinned.** A run uses the catalog as it was when the run started, through every nested plan and subagent, even if the tenant changes a definition while it runs. Its `run_started` entry records `catalog.revision`, the tenant's catalog revision it read, and `catalog.skipped`, any definition it left out and why.
+
+## Saving from a run
+
+With a catalog, serve mode turns on drafting, toward the catalog only:
+
+| Tool | Saves |
+| --- | --- |
+| `builtin__save_tool` | A tool, after the same checks as locally. No test run is needed, since nobody is there to approve one. |
+| `builtin__save_agent` | An agent, checked against the run's tools, model roles and other agents. |
+| `builtin__save_plan` | A plan, checked like `builtin__check_plan`: every tool it calls must exist for the tenant. |
+
+A tool or agent saved during a run can be used later in that same run. A saved plan can be called from the tenant's next run.
+
+Without `[catalog]`, serve mode keeps refusing these tools with `drafting_disabled`. Locally, `builtin__save_tool` and `builtin__save_agent` write files as before, and `builtin__save_plan` is refused.
+
+## Manage it over HTTP
+
+Every request is scoped to the token's `tenant`. Reads need the `catalog:read` scope; writes need `catalog:write`.
+
+| Method and path | Does |
+| --- | --- |
+| `GET /v1/catalog?kind=tool` | Lists the live definitions, all kinds or one, with the tenant's current `revision` |
+| `GET /v1/catalog/{kind}/{name}` | Returns the live definition with its `source`; `?version=2` returns that version |
+| `GET /v1/catalog/{kind}/{name}/versions` | Lists every version, oldest first |
+| `PUT /v1/catalog/{kind}/{name}` | Saves `{"source": "<the YAML file>"}` as a new version, after the same checks as the save tools |
+| `PUT /v1/catalog/{kind}/{name}/live` | Points the name at `{"version": n}` |
+| `DELETE /v1/catalog/{kind}/{name}` | Removes the name and keeps its versions |
+
+`kind` is `plan`, `agent` or `tool`. `name` is the plan's identifier, or the agent's or tool's name without a prefix, and must match the name in the file.
+
+```bash
+curl -s -X PUT http://127.0.0.1:8080/v1/catalog/tool/lookup_order \
+  -H "Authorization: Bearer $WRITE" \
+  -H "Content-Type: application/json" \
+  -d "$(jq -n --rawfile source lookup_order.yaml '{source: $source}')"
+```
+
+```json
+{ "kind": "tool", "name": "lookup_order", "version": 3, "revision": 12 }
+```
+
+`GET /v1/plans` lists the tenant's plans beside the deployment's. A tenant's plan carries `catalog_version`, the version a run started now would use.
+
+| Status | `code` | When |
+| --- | --- | --- |
+| 403 | `tool_kind_not_allowed` | The tool's kind isn't in `[catalog].tool_kinds` |
+| 404 | `not_found` | No such definition or version, or the deployment has no catalog |
+| 409 | `name_taken` | The deployment already uses the name |
+| 422 | `invalid_input` | The file doesn't parse, names something else, or has problems; `problems` lists them |

@@ -4,7 +4,9 @@ use super::compose::{
     QUESTION_FORM_TOOL,
 };
 use super::doc::{parse_plan_source, PlanDoc};
-use super::drafter::{drafter_tool_defs, SAVE_AGENT_TOOL, SAVE_TOOL_TOOL, TRY_TOOL_TOOL};
+use super::drafter::{
+    drafter_tool_defs, SAVE_AGENT_TOOL, SAVE_PLAN_TOOL, SAVE_TOOL_TOOL, TRY_TOOL_TOOL,
+};
 use super::search::{
     search_tool_defs, CATALOG_TOOLS_TOOL, DESCRIBE_TOOLS_TOOL, SCORE_CANDIDATES_TOOL,
 };
@@ -15,7 +17,7 @@ use std::collections::BTreeSet;
 
 pub const VALIDATE_PLAN_TOOL: &str = "builtin__validate_plan";
 
-pub const NATIVE_TOOLS: [&str; 11] = [
+pub const NATIVE_TOOLS: [&str; 12] = [
     VALIDATE_PLAN_TOOL,
     CATALOG_TOOLS_TOOL,
     SCORE_CANDIDATES_TOOL,
@@ -27,6 +29,7 @@ pub const NATIVE_TOOLS: [&str; 11] = [
     TRY_TOOL_TOOL,
     SAVE_TOOL_TOOL,
     SAVE_AGENT_TOOL,
+    SAVE_PLAN_TOOL,
 ];
 
 const CONTROL_TOOLS: &[&str] = &["exit", "route", "filter", "map", "reduce", "agent", "ask"];
@@ -71,7 +74,9 @@ pub fn native_tool_defs() -> Vec<ToolDef> {
 
 impl Pipeline {
     pub(super) async fn call_native(&self, name: &str, input: Value) -> ToolOutcome {
-        if self.drafted.drafting_disabled && matches!(name, SAVE_TOOL_TOOL | SAVE_AGENT_TOOL) {
+        if self.drafted.drafting_disabled
+            && matches!(name, SAVE_TOOL_TOOL | SAVE_AGENT_TOOL | SAVE_PLAN_TOOL)
+        {
             return ToolOutcome {
                 result: super::drafter::drafting_disabled(),
                 is_error: true,
@@ -89,6 +94,7 @@ impl Pipeline {
             TRY_TOOL_TOOL => self.try_tool(input).await,
             SAVE_TOOL_TOOL => self.save_tool(input).await,
             SAVE_AGENT_TOOL => self.save_agent(input).await,
+            SAVE_PLAN_TOOL => self.save_plan(input).await,
             _ => Err(format!("unknown native tool '{name}'")),
         };
         match result {

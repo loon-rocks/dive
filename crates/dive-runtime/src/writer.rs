@@ -357,6 +357,7 @@ mod tests {
                 trace_id: None,
                 plan: None,
                 synthetic: false,
+                catalog: None,
             },
         }
     }

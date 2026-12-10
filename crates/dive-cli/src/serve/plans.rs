@@ -33,6 +33,8 @@ pub struct PlanBody {
     pub input_schema: Option<Value>,
     #[schema(value_type = Option<Object>)]
     pub result_schema: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_version: Option<u64>,
 }
 
 impl From<PlanInfo> for PlanBody {
@@ -43,6 +45,7 @@ impl From<PlanInfo> for PlanBody {
             description: plan.description,
             input_schema: plan.input_schema,
             result_schema: plan.result_schema,
+            catalog_version: plan.catalog_version,
         }
     }
 }
@@ -85,8 +88,9 @@ pub async fn list(
     caller: Caller,
 ) -> Result<Json<PlanList>, ServeError> {
     caller.claims.require("plans:read")?;
+    let runtime = state.tenant_view(&caller.claims).await?;
     Ok(Json(PlanList {
-        plans: run::plans(&state.runtime)
+        plans: run::plans(&runtime)
             .into_iter()
             .map(PlanBody::from)
             .collect(),
@@ -112,7 +116,8 @@ pub async fn show(
     caller: Caller,
 ) -> Result<Json<PlanBody>, ServeError> {
     caller.claims.require("plans:read")?;
-    run::plan(&state.runtime, &plan)
+    let runtime = state.tenant_view(&caller.claims).await?;
+    run::plan(&runtime, &plan)
         .map(|plan| Json(PlanBody::from(plan)))
         .ok_or_else(|| ServeError::NotFound(format!("no plan named '{plan}'")))
 }

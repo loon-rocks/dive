@@ -36,6 +36,7 @@ pub async fn begin(
             trace_id: run.trace.as_ref().map(|trace| trace.trace_id.clone()),
             plan: serde_json::to_value(doc).ok(),
             synthetic: false,
+            catalog: None,
         },
     };
     RunWriter::start(Arc::clone(store), start, cancel).await

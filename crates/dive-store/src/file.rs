@@ -36,7 +36,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub const STORE_FORMAT: u32 = 5;
+pub const STORE_FORMAT: u32 = 6;
 
 pub const STORE_FORMAT_OLDEST: u32 = 1;
 
@@ -208,6 +208,7 @@ fn migrate(root: &Path, identity: &Identity) -> Result<(), StoreError> {
             2 => {}
             3 => move_files_v3(root)?,
             4 => crate::migrate::sessions_v4(root, identity)?,
+            5 => {}
             other => {
                 return Err(StoreError(format!(
                     "no migration from store version {other}"

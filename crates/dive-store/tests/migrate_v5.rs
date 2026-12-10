@@ -77,7 +77,10 @@ fn every_frozen_version_4_thread_migrates_to_the_frozen_version_5_layout() {
         outside_threads(data_files(dir.path())),
         data_files(&expected)
     );
-    for file in data_files(&expected) {
+    for file in data_files(&expected)
+        .into_iter()
+        .filter(|file| file != Path::new("FORMAT"))
+    {
         assert_eq!(
             contents(&dir.path().join(&file)),
             contents(&expected.join(&file)),
@@ -108,7 +111,50 @@ fn migrating_leaves_the_version_4_threads_untouched() {
 }
 
 #[tokio::test]
-async fn a_frozen_version_5_data_directory_opens_as_is() {
+async fn a_frozen_version_5_data_directory_migrates_to_6_changing_only_its_marker() {
+    let dir = copy_fixture("v5");
+    FileStore::open_as(dir.path(), &ada()).unwrap();
+    assert_eq!(marker_format(dir.path()).unwrap(), Some(STORE_FORMAT));
+    let expected = fixture_dir("v5");
+    assert_eq!(data_files(dir.path()), data_files(&expected));
+    for file in data_files(&expected)
+        .into_iter()
+        .filter(|file| file != Path::new("FORMAT"))
+    {
+        assert_eq!(
+            std::fs::read(dir.path().join(&file)).unwrap(),
+            std::fs::read(expected.join(&file)).unwrap(),
+            "{}",
+            file.display()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_frozen_version_6_data_directory_opens_as_is_with_its_catalog_pin() {
+    let dir = copy_fixture("v6");
+    let store = FileStore::open_as(dir.path(), &ada()).unwrap();
+    let entries = store.load_entries("91a400000001", None).await.unwrap();
+    let EntryBody::RunStarted(started) = &entries[0].body else {
+        panic!("{:?}", entries[0].body);
+    };
+    let pin = started.catalog.as_ref().unwrap();
+    assert_eq!(pin.revision, 7);
+    assert_eq!(pin.skipped.len(), 1);
+    let expected = fixture_dir("v6");
+    assert_eq!(data_files(dir.path()), data_files(&expected));
+    for file in data_files(&expected) {
+        assert_eq!(
+            std::fs::read(dir.path().join(&file)).unwrap(),
+            std::fs::read(expected.join(&file)).unwrap(),
+            "{}",
+            file.display()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_frozen_version_5_data_directory_reads_its_sessions() {
     let dir = copy_fixture("v5");
     let store = FileStore::open_as(dir.path(), &ada()).unwrap();
     let listed = store
@@ -120,16 +166,6 @@ async fn a_frozen_version_5_data_directory_opens_as_is() {
         .sessions
         .iter()
         .all(|meta| meta.kind == SessionKind::Chat && meta.tenant == "local"));
-    let expected = fixture_dir("v5");
-    assert_eq!(data_files(dir.path()), data_files(&expected));
-    for file in data_files(&expected) {
-        assert_eq!(
-            std::fs::read(dir.path().join(&file)).unwrap(),
-            std::fs::read(expected.join(&file)).unwrap(),
-            "{}",
-            file.display()
-        );
-    }
 }
 
 fn kinds(entries: &[Entry]) -> Vec<String> {

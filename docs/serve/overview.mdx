@@ -57,9 +57,9 @@ Every request carries a run token: a JWT your app signs with its private key. Di
 
 ## How it runs
 
-- **Serve mode.** `dive serve` reads only the project's `.dive/config.toml` and the plans and tools inside the project. It ignores `~/.config/dive`, records no tool shapes, refuses drafting saves, and starts exec tools from an empty environment. See [`[serve]`](/reference/configuration#param-serve).
+- **Serve mode.** `dive serve` reads only the project's `.dive/config.toml` and the plans and tools inside the project. It ignores `~/.config/dive`, records no tool shapes, refuses drafting saves unless a [tenant catalog](/serve/catalog) is configured, and starts exec tools from an empty environment. See [`[serve]`](/reference/configuration#param-serve).
 - **Sessions and runs.** Each start creates a new plan [session](/reference/data-directory#sessions-and-runs) holding one run, stamped with the token's `tenant` and `sub`. The run's id is the token's `jti`.
-- **Plans you can start.** Plans from the project's plan directories and from installed packs, except a pack's private plans. Built-in plans aren't served.
+- **Plans you can start.** Plans from the project's plan directories and from installed packs, except a pack's private plans, plus the token's tenant's own plans from its [catalog](/serve/catalog). Built-in plans aren't served.
 - **Asks.** Nobody can answer an `ask` step yet, so each one follows its `whenUnanswered`.
 - **Limits.** `[serve].max_runs` caps the runs one process runs at once, and `max_runs_per_tenant` caps one tenant's. A start over either limit gets `429 at_capacity`. At `max_runs`, `/readyz` returns 503 so a load balancer sends starts elsewhere.
 - **Stopping.** On SIGTERM or Ctrl-C, the server stops taking new connections, `/readyz` returns 503, and every running plan run stops before its next tool call and ends `interrupted`. Open streams close after the `run_ended` entry reaches them. A run still inside a tool call 2 seconds before `[serve].shutdown_grace_secs` runs out is ended `interrupted` without waiting for the tool, and the process exits.

@@ -26,6 +26,12 @@
         "tools/reference/native/save_tool",
         "tools/reference/native/save_agent"
       ]
+    },
+    {
+      "group": "Other",
+      "pages": [
+        "tools/reference/native/save_plan"
+      ]
     }
   ],
   "root": "tools/reference/native-tools"

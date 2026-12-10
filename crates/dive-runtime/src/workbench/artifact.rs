@@ -393,6 +393,9 @@ fn existing_agent(name: &str, pipeline: &Pipeline) -> Result<Existing, String> {
             name: pack_bare(&source.name, dive_core::packs::ItemKind::Agent, &name),
             origin: Origin::Pack(source.clone()),
         }),
+        AgentSource::Catalog { .. } => Err(format!(
+            "agent '{name}' lives in the tenant catalog; change it through dive serve's catalog endpoints"
+        )),
         AgentSource::Builtin => {
             let mut value = serde_yaml::to_value(&doc).map_err(|e| e.to_string())?;
             dive_core::format::stamp(dive_core::format::Kind::Agent, &mut value);

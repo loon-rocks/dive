@@ -605,6 +605,7 @@ impl ChatSession {
                         trace_id: run.trace.as_ref().map(|trace| trace.trace_id.clone()),
                         plan: None,
                         synthetic: false,
+                        catalog: None,
                     },
                 };
                 let started = RunWriter::start_with(
@@ -1134,6 +1135,7 @@ mod tests {
                     trace_id: None,
                     plan: None,
                     synthetic: false,
+                    catalog: None,
                 },
             },
             None,

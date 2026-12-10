@@ -182,6 +182,7 @@
             "pages": [
               "serve/run-tokens",
               "serve/postgres",
+              "serve/catalog",
               "serve/api"
             ]
           },
@@ -432,7 +433,7 @@
     "plan_file_version": "3",
     "tool_file_version": "5",
     "agent_file_version": "2",
-    "data_directory_version": "5",
+    "data_directory_version": "6",
     "pack_file_version": "2",
     "pack_lock_version": "1"
   }

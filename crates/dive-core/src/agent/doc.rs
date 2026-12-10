@@ -52,6 +52,9 @@ pub enum AgentSource {
         source: crate::packs::PackSource,
         path: PathBuf,
     },
+    Catalog {
+        version: u64,
+    },
 }
 
 impl AgentSource {
@@ -60,6 +63,7 @@ impl AgentSource {
             AgentSource::Builtin => "built-in".to_string(),
             AgentSource::File(path) => path.display().to_string(),
             AgentSource::Pack { source, .. } => source.describe(),
+            AgentSource::Catalog { version } => format!("tenant catalog, version {version}"),
         }
     }
 

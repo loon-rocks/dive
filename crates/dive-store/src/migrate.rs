@@ -371,6 +371,7 @@ fn synthetic_runs(
             trace_id: None,
             plan: None,
             synthetic: true,
+            catalog: None,
         };
         let first_seq = log.push(
             NewEntry::new(RUN_AUTHOR, EntryBody::RunStarted(started)),

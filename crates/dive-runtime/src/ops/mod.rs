@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod catalog;
 pub mod config;
 pub mod mcp;
 pub mod models;

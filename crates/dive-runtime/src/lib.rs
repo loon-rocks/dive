@@ -17,6 +17,7 @@ pub mod scope;
 pub mod scoped;
 pub mod secrets;
 pub mod telemetry;
+pub mod tenant;
 pub mod workbench;
 pub mod writer;
 

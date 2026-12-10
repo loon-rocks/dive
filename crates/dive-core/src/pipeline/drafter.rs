@@ -21,12 +21,14 @@ pub const SAVE_TOOL_TOOL: &str = "builtin__save_tool";
 
 pub const SAVE_AGENT_TOOL: &str = "builtin__save_agent";
 
+pub const SAVE_PLAN_TOOL: &str = "builtin__save_plan";
+
 pub const DRAFTING_DISABLED: &str = "drafting_disabled";
 
 pub fn drafting_disabled() -> Value {
     json!({
         "error": DRAFTING_DISABLED,
-        "problems": ["this Dive runs in serve mode, where tools and agents can't be saved"],
+        "problems": ["this Dive runs in serve mode without a tenant catalog, where plans, tools and agents can't be saved"],
     })
 }
 
@@ -55,6 +57,7 @@ pub struct Drafted {
     pub token_origins: Vec<String>,
     pub pack_sources: Vec<crate::packs::PackSource>,
     pub secrets: Arc<dyn SecretSource>,
+    pub catalog: Option<Arc<crate::catalog::Target>>,
 }
 
 impl Default for Drafted {
@@ -74,6 +77,7 @@ impl Default for Drafted {
             token_origins: Vec::new(),
             pack_sources: Vec::new(),
             secrets: Arc::new(crate::secrets::system()),
+            catalog: None,
         }
     }
 }
@@ -124,6 +128,11 @@ impl Drafted {
 
     pub fn with_secrets(mut self, secrets: Arc<dyn SecretSource>) -> Self {
         self.secrets = secrets;
+        self
+    }
+
+    pub fn with_catalog(mut self, target: Arc<crate::catalog::Target>) -> Self {
+        self.catalog = Some(target);
         self
     }
 
@@ -263,6 +272,34 @@ pub fn drafter_tool_defs() -> Vec<ToolDef> {
                     "saved": {"type": "string"},
                     "path": {"type": "string"},
                     "untested": {"type": "boolean"},
+                    "error": {"type": "string"},
+                    "problems": {"type": "array", "items": {"type": "string"}}
+                }
+            })),
+            output_example: None,
+            read_only: Some(false),
+            file_input: Default::default(),
+        },
+        ToolDef {
+            name: SAVE_PLAN_TOOL.to_string(),
+            description: "Checks a plan file the way builtin__check_plan does and saves it as a \
+                          new version of the plan in this deployment's tenant catalog, so later \
+                          runs can call it as plan__<identifier>. Only available in dive serve \
+                          with a tenant catalog."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["yaml"],
+                "properties": {
+                    "yaml": {"type": "string", "description": "The whole plan file"}
+                }
+            }),
+            output_schema: Some(json!({
+                "type": "object",
+                "properties": {
+                    "saved": {"type": "string"},
+                    "version": {"type": "integer"},
+                    "revision": {"type": "integer"},
                     "error": {"type": "string"},
                     "problems": {"type": "array", "items": {"type": "string"}}
                 }
@@ -551,6 +588,126 @@ impl Pipeline {
             .await)
     }
 
+    pub(super) async fn save_plan(&self, input: Value) -> Result<Value, String> {
+        Ok(self
+            .save_plan_source(input["yaml"].as_str().unwrap_or_default())
+            .await)
+    }
+
+    pub async fn save_plan_source(&self, yaml: &str) -> Value {
+        if self.drafted.drafting_disabled {
+            return drafting_disabled();
+        }
+        let Some(target) = self.drafted.catalog.clone() else {
+            return refused(
+                "plans are saved to a tenant catalog, which only dive serve with [catalog] has; save plan files with `dive plan` or the workbench",
+                Vec::new(),
+            );
+        };
+        let doc = match super::doc::parse_plan_source(yaml, "plan") {
+            Ok(doc) => doc,
+            Err(error) => return refused("the plan file is not valid", vec![error.to_string()]),
+        };
+        if let Err(error) = super::doc::validate_doc(&doc) {
+            return refused("the plan file is not valid", vec![error]);
+        }
+        let catalog = self.live_catalog();
+        let others: Vec<super::doc::PlanDoc> = self
+            .plans
+            .iter()
+            .filter(|plan| plan.identifier != doc.identifier)
+            .cloned()
+            .collect();
+        let problems: Vec<String> =
+            super::authoring::plan_problems(&doc, &others, catalog.as_ref())
+                .into_iter()
+                .filter(|problem| !problem.starts_with("note: "))
+                .collect();
+        if !problems.is_empty() {
+            return refused("the plan has problems", problems);
+        }
+        if let Some(refusal) = target.refusal(crate::catalog::Kind::Plan, &doc.identifier, None) {
+            return refusal;
+        }
+        match target
+            .save(
+                crate::catalog::Kind::Plan,
+                &doc.identifier,
+                &stamped(yaml, crate::format::Kind::Plan),
+            )
+            .await
+        {
+            Ok(saved) => json!({
+                "saved": doc.tool_name(),
+                "version": saved.version,
+                "revision": saved.revision,
+                "note": "runs started from now on can call it",
+            }),
+            Err(error) => refused(error.to_string(), Vec::new()),
+        }
+    }
+
+    async fn save_tool_to_catalog(
+        &self,
+        target: &crate::catalog::Target,
+        doc: UserToolDoc,
+        yaml: &str,
+    ) -> Value {
+        if doc.generated.is_some() {
+            return refused(
+                "only a generator sets `generated`; drop it from the tool file",
+                Vec::new(),
+            );
+        }
+        let tool_kind = crate::catalog::tool_kind_of(&doc.kind);
+        if let Some(refusal) =
+            target.refusal(crate::catalog::Kind::Tool, &doc.name, Some(tool_kind))
+        {
+            return refusal;
+        }
+        let name = format!("{USER_TOOL_PREFIX}{}", doc.name);
+        match target
+            .save(
+                crate::catalog::Kind::Tool,
+                &doc.name,
+                &stamped(yaml, crate::format::Kind::Tool),
+            )
+            .await
+        {
+            Ok(saved) => {
+                self.drafted.add_tool(doc);
+                json!({"saved": name, "version": saved.version, "revision": saved.revision})
+            }
+            Err(error) => refused(error.to_string(), Vec::new()),
+        }
+    }
+
+    async fn save_agent_to_catalog(
+        &self,
+        target: &crate::catalog::Target,
+        doc: AgentDoc,
+        yaml: &str,
+    ) -> Value {
+        if let Some(refusal) = target.refusal(crate::catalog::Kind::Agent, &doc.name, None) {
+            return refusal;
+        }
+        match target
+            .save(
+                crate::catalog::Kind::Agent,
+                &doc.name,
+                &stamped(yaml, crate::format::Kind::Agent),
+            )
+            .await
+        {
+            Ok(saved) => {
+                let name = doc.name.clone();
+                self.drafted.add_agent(doc);
+                json!({"saved": name, "version": saved.version, "revision": saved.revision})
+            }
+            Err(error) => refused(error.to_string(), Vec::new()),
+        }
+    }
+
     pub(super) async fn save_agent(&self, input: Value) -> Result<Value, String> {
         Ok(self
             .save_agent_file(
@@ -632,6 +789,9 @@ impl Pipeline {
             Ok(doc) => doc,
             Err(problems) => return refused("the tool file is not valid", problems),
         };
+        if let Some(target) = self.drafted.catalog.clone() {
+            return self.save_tool_to_catalog(&target, doc, yaml).await;
+        }
         if !untested && !self.tool_was_tested(yaml) {
             return refused(
                 "this exact file hasn't passed a test run: test it first, or save it untested if the user said not to test it",
@@ -773,6 +933,9 @@ impl Pipeline {
             Ok(doc) => doc,
             Err(problems) => return refused("the agent file has problems", problems),
         };
+        if let Some(target) = self.drafted.catalog.clone() {
+            return self.save_agent_to_catalog(&target, doc, yaml).await;
+        }
         let Some(dir) = self.drafted.agents_dir.clone() else {
             return refused("no agents directory is available", Vec::new());
         };

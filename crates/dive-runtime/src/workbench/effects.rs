@@ -90,6 +90,7 @@ impl Workbench {
                         trace_id: None,
                         plan: None,
                         synthetic: false,
+                        catalog: None,
                     },
                 };
                 match crate::writer::RunWriter::start(ctx.store.clone(), start, None).await {

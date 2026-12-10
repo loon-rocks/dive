@@ -8,12 +8,13 @@ All paths are under the server's address. Bodies are JSON. The OpenAPI document 
 
 | Method and path | Does |
 | --- | --- |
-| `GET /v1/plans` | Lists the plans you can start, with their descriptions and input schemas |
+| `GET /v1/plans` | Lists the plans you can start, with their descriptions and input schemas: the deployment's and the token's tenant's own |
 | `GET /v1/plans/{plan}` | Returns one plan: description, input schema, and result schema when it declares `output_schema` |
 | `POST /v1/plans/{plan}/runs` | Starts a run and returns at once |
 | `GET /v1/runs/{run}` | Returns the run's status, outcome, result and usage |
 | `GET /v1/runs/{run}/entries` | Streams the run's entries |
 | `POST /v1/runs/{run}/cancel` | Asks the run to stop after the tool call in progress |
+| `GET`, `PUT`, `DELETE /v1/catalog…` | Reads and changes the tenant's own plans, agents and tools; see [Tenant catalog](/serve/catalog) |
 | `GET /healthz` | 200 while the process is up |
 | `GET /readyz` | 200 when the process takes runs; 503 while stopping or at `max_runs` |
 
@@ -109,9 +110,11 @@ Every error has one shape:
 | 400 | `bad_request` | The body isn't JSON or has no `input`, or `Last-Event-ID` isn't a seq |
 | 401 | `invalid_token` | No token, a bad signature, the wrong `iss` or `aud`, expired, or no `sub`, `tenant` or start `jti` |
 | 403 | `forbidden` | A missing scope, or a `plan` claim that differs from the path |
+| 403 | `tool_kind_not_allowed` | A catalog save of a tool kind `[catalog].tool_kinds` leaves out |
 | 404 | `not_found` | An unknown plan, or a run that doesn't exist or belongs to another tenant |
 | 409 | `idempotency_violation` | The start's `jti` already started a run; `run_id` and `session_id` name it |
-| 422 | `invalid_input` | The input doesn't match the plan's input schema; `problems` lists why |
+| 409 | `name_taken` | A catalog save under a name the deployment already uses |
+| 422 | `invalid_input` | The input doesn't match the plan's input schema, or a catalog file has problems; `problems` lists why |
 | 429 | `at_capacity` | The process or the tenant is at its run limit; `Retry-After` says when to retry |
 | 503 | `shutting_down` | The process is stopping |
 | 503 | `plan_unavailable` | The plan needs an MCP server or tool this deployment doesn't have |

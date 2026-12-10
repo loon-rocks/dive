@@ -69,6 +69,7 @@ fn agent_scope(doc: &AgentDoc, context: &crate::scope::ListContext) -> crate::sc
         dive_core::agent::doc::AgentSource::Builtin => crate::scope::Scope::Builtin,
         dive_core::agent::doc::AgentSource::File(path) => context.scope_of_path(path),
         dive_core::agent::doc::AgentSource::Pack { .. } => crate::scope::Scope::Pack,
+        dive_core::agent::doc::AgentSource::Catalog { .. } => crate::scope::Scope::Project,
     }
 }
 

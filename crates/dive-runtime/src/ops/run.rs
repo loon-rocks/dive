@@ -30,18 +30,30 @@ pub struct PlanInfo {
     pub description: String,
     pub input_schema: Option<Value>,
     pub result_schema: Option<Value>,
+    pub catalog_version: Option<u64>,
 }
 
-impl From<&PlanDoc> for PlanInfo {
-    fn from(doc: &PlanDoc) -> Self {
+impl PlanInfo {
+    fn of(runtime: &Runtime, doc: &PlanDoc) -> Self {
         Self {
             identifier: doc.identifier.clone(),
             name: doc.name.clone(),
             description: doc.description.clone(),
             input_schema: doc.input_schema.clone(),
             result_schema: doc.output_schema.clone(),
+            catalog_version: runtime.tenant().and_then(|tenant| {
+                tenant.version_of(dive_core::catalog::Kind::Plan, &doc.identifier)
+            }),
         }
     }
+}
+
+fn startable(runtime: &Runtime, doc: &PlanDoc) -> bool {
+    doc.path.is_some()
+        || doc.pack.is_some()
+        || runtime
+            .tenant()
+            .is_some_and(|tenant| tenant.has_plan(&doc.identifier))
 }
 
 fn callable(runtime: &Runtime) -> Vec<PlanDoc> {
@@ -50,20 +62,23 @@ fn callable(runtime: &Runtime) -> Vec<PlanDoc> {
         .plan_docs()
         .docs
         .into_iter()
-        .filter(|doc| doc.path.is_some() || doc.pack.is_some())
+        .filter(|doc| startable(runtime, doc))
         .filter(|doc| packs.shows(&Origin::Outside, &doc.identifier))
         .collect()
 }
 
 pub fn plans(runtime: &Runtime) -> Vec<PlanInfo> {
-    callable(runtime).iter().map(PlanInfo::from).collect()
+    callable(runtime)
+        .iter()
+        .map(|doc| PlanInfo::of(runtime, doc))
+        .collect()
 }
 
 pub fn plan(runtime: &Runtime, identifier: &str) -> Option<PlanInfo> {
     callable(runtime)
         .iter()
         .find(|doc| doc.identifier == identifier)
-        .map(PlanInfo::from)
+        .map(|doc| PlanInfo::of(runtime, doc))
 }
 
 #[derive(Debug)]
@@ -159,7 +174,7 @@ pub fn check_plan(
     let doc = loaded
         .docs
         .iter()
-        .filter(|doc| doc.path.is_some() || doc.pack.is_some())
+        .filter(|doc| startable(runtime, doc))
         .find(|doc| doc.identifier == plan && packs.shows(&Origin::Outside, &doc.identifier))
         .cloned()
         .ok_or_else(|| StartFailure::NoPlan(plan.to_string()))?;
@@ -206,6 +221,10 @@ pub async fn start_plan(
         identity,
         token,
     } = request;
+    let runtime = &runtime
+        .for_tenant(&identity.tenant, &identity.user)
+        .await
+        .map_err(StartFailure::Internal)?;
     let doc = check_plan(runtime, &plan, &mut input)?;
     if let Some(existing) = store.get_run(&run_id).await? {
         return Err(duplicate(existing, &identity.tenant));
@@ -217,7 +236,8 @@ pub async fn start_plan(
         run = run.with_token(token);
     }
     let run = Arc::new(run);
-    let writer = begin(store, &run, &doc, &input, title.as_deref(), &control).await?;
+    let pin = runtime.tenant().map(|tenant| tenant.pin());
+    let writer = begin(store, &run, &doc, &input, title.as_deref(), &control, pin).await?;
     steps.attach(writer.hook());
     let pipeline = match runtime
         .pipeline_with(
@@ -282,6 +302,7 @@ async fn begin(
     input: &Value,
     title: Option<&str>,
     control: &RunControl,
+    catalog: Option<dive_core::store::CatalogPin>,
 ) -> Result<RunWriter, StartFailure> {
     let title = title
         .map(str::trim)
@@ -302,6 +323,7 @@ async fn begin(
             trace_id: run.trace.as_ref().map(|trace| trace.trace_id.clone()),
             plan: serde_json::to_value(doc).ok(),
             synthetic: false,
+            catalog,
         },
     };
     match RunWriter::start(Arc::clone(store), start, Some(control.cancel.clone())).await {
@@ -571,6 +593,7 @@ mod tests {
             &serde_json::json!({"day": 1}),
             Some("Digest for Monday"),
             &RunControl::new(),
+            None,
         )
         .await
         .unwrap();

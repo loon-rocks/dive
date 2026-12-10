@@ -208,6 +208,17 @@ pub struct RunStarted {
     pub plan: Option<Value>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub synthetic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<CatalogPin>,
+}
+
+/// The tenant catalog a run started against: the revision it read, and the
+/// definitions it left out and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogPin {
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
