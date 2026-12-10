@@ -80,7 +80,8 @@ steps:
            kind.
 
         2. Otherwise the kind is UNACCOUNTED FOR if its model diff changes
-           the schema of the file: adds a field (optional or required),
+           the schema of the file (the types serialized into it; see 3):
+           adds a field (optional or required),
            removes a field, renames a field or an enum value, adds or
            removes an enum variant, changes a field's type or shape, or
            changes what values a field accepts or what an existing value
@@ -90,7 +91,13 @@ steps:
         3. Otherwise the kind is fine. Changes to code that is not part of
            a file's schema — validation messages, loaders, helper
            functions, the description text of a schema property, doc
-           comments, tests — are not schema changes.
+           comments, tests — are not schema changes. A model file also
+           holds runtime types that are never read from or written to the
+           file: they derive no Serialize, Deserialize or JsonSchema and no
+           serialized type contains them. Adding, removing or renaming
+           their fields or variants is not a schema change. In
+           crates/dive-core/src/agent/doc.rs, `AgentSource` is one: it
+           records where the runtime loaded an agent from.
 
         Judge only from what you can see; a diff may end with a truncation
         marker.
