@@ -262,9 +262,16 @@ properties:
     properties:
       backend:
         type: string
-        enum: [file, memory]
+        enum: [file, memory, postgres]
         default: file
-        description: "`memory` keeps nothing between runs. `DIVE_STORAGE` overrides it."
+        description: "`memory` keeps nothing between runs. `postgres` keeps sessions and runs in the Postgres database at `url`, shared by every process that uses it, and needs `files` set. `DIVE_STORAGE` overrides it."
+      url:
+        type: string
+        description: "The Postgres connection URL, such as `postgres://dive@db/dive`. Required for `postgres`. Expands `${NAME}` references."
+      max_connections:
+        type: integer
+        default: 10
+        description: The most connections one Dive process opens to Postgres.
       files:
         type: object
         description: "Where files that tools return, such as screenshots, are kept. Omitted, files follow `backend`: under `<data_dir>/files`, or in memory."
@@ -292,6 +299,21 @@ properties:
           secret_access_key:
             type: string
             description: The secret access key. Expands `${NAME}` references.
+  catalog:
+    type: object
+    description: "Where `dive serve` keeps each tenant's own plans, agents and tools, which its agents save during runs. See [Tenant catalog](/serve/catalog)."
+    properties:
+      backend:
+        type: string
+        enum: [none, memory, postgres]
+        default: none
+        description: "`none` refuses saves in `dive serve`. `postgres` keeps definitions in the `[storage]` database and needs `storage.backend = \"postgres\"`. `memory` keeps nothing between runs."
+      tool_kinds:
+        type: array
+        items:
+          type: string
+          enum: [exec, prompt, reshape, image, http, decision]
+        description: The tool kinds tenants may save. Omitted means every kind. Checked when a tool is saved and again when a run loads it.
   user:
     type: object
     description: About you, for agent prompts.
@@ -537,6 +559,7 @@ x-environment:
         values:
           file: Under `settings.data_dir`.
           memory: In memory only. Nothing is kept between runs.
+          postgres: In the Postgres database at `storage.url`.
   - group: HTTP service
     variables:
       - name: DIVE_SERVE_DOCS

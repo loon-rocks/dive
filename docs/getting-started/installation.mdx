@@ -59,7 +59,7 @@ docker run --rm \
 ## First-run notes
 
 - Dive creates its [data directory](/reference/data-directory) at `~/.local/share/dive/` on first use (configurable via `[settings] data_dir`).
-- State is plain files under the data directory, safe under concurrent runs. Use `DIVE_STORAGE=memory` for ephemeral runs that should leave nothing behind.
+- State is plain files under the data directory, safe under concurrent runs. Use `DIVE_STORAGE=memory` for ephemeral runs that should leave nothing behind. [`dive serve`](/serve/postgres) can keep state in Postgres instead.
 
 ## Upgrading from graph
 

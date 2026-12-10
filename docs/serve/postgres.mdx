@@ -1,0 +1,51 @@
+---
+title: "Run several replicas on Postgres"
+sidebarTitle: "Postgres"
+description: "Keep sessions and runs in Postgres so several dive serve processes share them: any replica reads, follows and cancels any run, and a replica that dies has its runs ended by the others."
+keywords: ["dive serve", "postgres", "replicas", "storage", "migrate"]
+---
+
+By default `dive serve` keeps sessions and runs as files in its data directory, which only one process can use. With the Postgres store, every replica reads and writes one database:
+
+- A run started on one replica can be read, followed and cancelled through any other.
+- A replica that stops renewing its runs' leases has them ended `interrupted` by whichever replica checks next.
+- Two starts on one session from different replicas give one run and one `409 busy`.
+
+## Configure it
+
+```toml .dive/config.toml
+version = {{config_file_version}}
+
+[storage]
+backend = "postgres"
+url = "${DIVE_POSTGRES_URL}"
+max_connections = 10
+
+[storage.files]
+backend = "s3"
+bucket = "dive-files"
+region = "us-east-1"
+access_key_id = "${DIVE_S3_ACCESS_KEY_ID}"
+secret_access_key = "${DIVE_S3_SECRET_ACCESS_KEY}"
+```
+
+- `url` is a Postgres connection URL. It expands `${NAME}`, so the password stays out of the file. An unset name stops the store from opening and names the variable.
+- `max_connections` caps each process's connections. The default is 10.
+- Postgres keeps no files, so `[storage.files]` must say where files that tools return go. Use `s3` when replicas run on different machines.
+- `DIVE_STORAGE=postgres` picks the Postgres store for one process without changing the file.
+
+## Migrations
+
+The database needs Dive's tables first. `dive serve` creates or updates them when it starts, under a Postgres advisory lock, so replicas starting together migrate once. To migrate in a separate deploy step instead:
+
+```bash
+DIVE_STORAGE=postgres dive store migrate
+```
+
+Every other command that opens the store checks the schema and refuses a database that has none, or one newer than it reads, naming both versions.
+
+## How it behaves
+
+- **Leases use the database's clock.** A run's lease expires 30 seconds after its last renewal by Postgres's `now()`, so replicas with drifting clocks agree on which runs have stopped.
+- **Reaping.** Each replica looks for expired leases when it starts and every 10 seconds. Two replicas never end the same run: each takes the expired sessions the other hasn't locked.
+- **Tenants.** Runs stay scoped to the token's tenant on every replica, as they are with the file store.

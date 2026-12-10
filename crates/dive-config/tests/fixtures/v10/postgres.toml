@@ -1,0 +1,15 @@
+version = 10
+
+[storage]
+backend = "postgres"
+url = "${DIVE_POSTGRES_URL:-postgres://dive@localhost/dive}"
+max_connections = 20
+
+[storage.files]
+backend = "s3"
+bucket = "dive-files"
+region = "us-east-1"
+
+[catalog]
+backend = "postgres"
+tool_kinds = ["prompt", "reshape", "http"]

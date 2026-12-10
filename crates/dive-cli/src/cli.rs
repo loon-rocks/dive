@@ -140,6 +140,11 @@ pub enum Command {
         #[command(subcommand)]
         command: ShapeCommand,
     },
+    /// Manage the runtime-state store
+    Store {
+        #[command(subcommand)]
+        command: StoreCommand,
+    },
     /// Show or initialize configuration
     Config {
         #[command(subcommand)]
@@ -817,6 +822,16 @@ pub enum ShapeCommand {
     Show {
         #[arg(help = "The tool's namespaced name")]
         tool: String,
+        #[arg(long, help = "Print a JSON envelope instead of text")]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum StoreCommand {
+    /// Bring a Postgres store's schema up to the one this Dive needs
+    #[command(after_long_help = "Examples:\n  DIVE_STORAGE=postgres dive store migrate")]
+    Migrate {
         #[arg(long, help = "Print a JSON envelope instead of text")]
         json: bool,
     },

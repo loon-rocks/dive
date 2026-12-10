@@ -3,9 +3,17 @@
 </ParamField>
 
 <ParamField body="storage.backend" type="enum<string>" default="file">
-  `memory` keeps nothing between runs. `DIVE_STORAGE` overrides it.
+  `memory` keeps nothing between runs. `postgres` keeps sessions and runs in the Postgres database at `url`, shared by every process that uses it, and needs `files` set. `DIVE_STORAGE` overrides it.
 
-  Available options: `file`, `memory`
+  Available options: `file`, `memory`, `postgres`
+</ParamField>
+
+<ParamField body="storage.url" type="string">
+  The Postgres connection URL, such as `postgres://dive@db/dive`. Required for `postgres`. Expands `${NAME}` references.
+</ParamField>
+
+<ParamField body="storage.max_connections" type="integer" default="10">
+  The most connections one Dive process opens to Postgres.
 </ParamField>
 
 <ParamField body="storage.files" type="object">

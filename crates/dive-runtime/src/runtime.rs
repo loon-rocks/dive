@@ -865,8 +865,8 @@ fn user_context_text(user: &dive_config::UserConfig) -> String {
 }
 
 /// Open the configured runtime-state store. Backend selection:
-/// `RuntimeOptions::storage_backend` (`file` | `memory`) wins over
-/// `[storage].backend`; the default is plain files under `data_dir`.
+/// `RuntimeOptions::storage_backend` (`file` | `memory` | `postgres`) wins
+/// over `[storage].backend`; the default is plain files under `data_dir`.
 pub fn open_store(
     config: &dive_config::Config,
     options: &RuntimeOptions,
@@ -874,6 +874,9 @@ pub fn open_store(
 ) -> Result<Arc<dyn Store>> {
     match storage_backend(config, options)? {
         dive_config::StorageBackend::Memory => Ok(Arc::new(MemoryStore::new())),
+        dive_config::StorageBackend::Postgres => Ok(Arc::new(
+            dive_store::PgStore::open(&postgres_settings(config)?).map_err(anyhow::Error::msg)?,
+        )),
         dive_config::StorageBackend::File => {
             let root = dive_config::expand_tilde(&config.settings.data_dir);
             let store = FileStore::open_as(&root, identity).map_err(anyhow::Error::msg)?;
@@ -900,14 +903,46 @@ pub fn open_files(
     ))
 }
 
-fn storage_backend(
+pub fn postgres_settings(config: &dive_config::Config) -> Result<dive_store::PgSettings> {
+    if let Some(missing) = config.storage.missing_env.first() {
+        anyhow::bail!(
+            "[storage].url needs {}, which is not set; set it, or store it with `dive secret set {}`",
+            missing.var,
+            missing.var
+        );
+    }
+    let Some(url) = config.storage.url.as_deref().filter(|url| !url.is_empty()) else {
+        anyhow::bail!("[storage].backend is postgres but [storage].url is not set");
+    };
+    Ok(dive_store::PgSettings {
+        max_connections: config.storage.max_connections(),
+        ..dive_store::PgSettings::new(url)
+    })
+}
+
+/// Bring the Postgres schema up to the one this binary needs, under an
+/// advisory lock so replicas starting together migrate once. Does nothing
+/// for the other backends.
+pub async fn migrate_store(config: &dive_config::Config, options: &RuntimeOptions) -> Result<()> {
+    if storage_backend(config, options)? != dive_config::StorageBackend::Postgres {
+        return Ok(());
+    }
+    let store =
+        dive_store::PgStore::open(&postgres_settings(config)?).map_err(anyhow::Error::msg)?;
+    store.migrate().await.map_err(anyhow::Error::msg)
+}
+
+pub fn storage_backend(
     config: &dive_config::Config,
     options: &RuntimeOptions,
 ) -> Result<dive_config::StorageBackend> {
     Ok(match options.storage_backend.as_deref() {
         Some("memory") => dive_config::StorageBackend::Memory,
         Some("file") => dive_config::StorageBackend::File,
-        Some(other) => anyhow::bail!("DIVE_STORAGE must be 'file' or 'memory', got '{other}'"),
+        Some("postgres") => dive_config::StorageBackend::Postgres,
+        Some(other) => {
+            anyhow::bail!("DIVE_STORAGE must be 'file', 'memory' or 'postgres', got '{other}'")
+        }
         None => config.storage.backend,
     })
 }

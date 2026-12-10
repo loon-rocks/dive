@@ -313,6 +313,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     };
     dive_runtime::identity::serve(&runtime.config.identity, "-", "-")?;
     let verifier = verifier(&serve, key.as_ref(), workspace.root())?;
+    dive_runtime::runtime::migrate_store(&runtime.config, runtime.options()).await?;
     let store = runtime.store()?;
     let runtime = Arc::new(runtime);
     let listen = args.listen.unwrap_or_else(|| serve.listen.clone());

@@ -33,6 +33,24 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
 
+      - name: Start Postgres (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo systemctl start postgresql.service
+          sudo -u postgres psql -c "create role dive superuser login password 'dive'"
+          sudo -u postgres createdb -O dive dive_test
+          echo "DIVE_TEST_POSTGRES_URL=postgres://dive:dive@localhost/dive_test" >> "$GITHUB_ENV"
+
+      - name: Start Postgres (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install postgresql@17
+          brew services start postgresql@17
+          bin="$(brew --prefix postgresql@17)/bin"
+          for _ in $(seq 30); do "$bin/pg_isready" -q -h localhost && break; sleep 1; done
+          "$bin/createdb" -h localhost dive_test
+          echo "DIVE_TEST_POSTGRES_URL=postgres://localhost/dive_test" >> "$GITHUB_ENV"
+
       - uses: mozilla/sccache-action@v0.0.10
 
       - uses: jdx/mise-action@v2

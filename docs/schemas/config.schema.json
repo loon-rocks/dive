@@ -38,6 +38,37 @@
     }
   ],
   "properties": {
+    "catalog": {
+      "description": "Where `dive serve` keeps each tenant's own plans, agents and tools, which its agents save during runs. See [Tenant catalog](/serve/catalog).",
+      "properties": {
+        "backend": {
+          "default": "none",
+          "description": "`none` refuses saves in `dive serve`. `postgres` keeps definitions in the `[storage]` database and needs `storage.backend = \"postgres\"`. `memory` keeps nothing between runs.",
+          "enum": [
+            "none",
+            "memory",
+            "postgres"
+          ],
+          "type": "string"
+        },
+        "tool_kinds": {
+          "description": "The tool kinds tenants may save. Omitted means every kind. Checked when a tool is saved and again when a run loads it.",
+          "items": {
+            "enum": [
+              "exec",
+              "prompt",
+              "reshape",
+              "image",
+              "http",
+              "decision"
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "dev": {
       "description": "Defaults for runs from the desktop app and the CLI.",
       "properties": {
@@ -567,10 +598,11 @@
       "properties": {
         "backend": {
           "default": "file",
-          "description": "`memory` keeps nothing between runs. `DIVE_STORAGE` overrides it.",
+          "description": "`memory` keeps nothing between runs. `postgres` keeps sessions and runs in the Postgres database at `url`, shared by every process that uses it, and needs `files` set. `DIVE_STORAGE` overrides it.",
           "enum": [
             "file",
-            "memory"
+            "memory",
+            "postgres"
           ],
           "type": "string"
         },
@@ -615,6 +647,15 @@
             "backend"
           ],
           "type": "object"
+        },
+        "max_connections": {
+          "default": 10,
+          "description": "The most connections one Dive process opens to Postgres.",
+          "type": "integer"
+        },
+        "url": {
+          "description": "The Postgres connection URL, such as `postgres://dive@db/dive`. Required for `postgres`. Expands `${NAME}` references.",
+          "type": "string"
         }
       },
       "type": "object"
@@ -799,7 +840,8 @@
           "overrides": "storage.backend",
           "values": {
             "file": "Under `settings.data_dir`.",
-            "memory": "In memory only. Nothing is kept between runs."
+            "memory": "In memory only. Nothing is kept between runs.",
+            "postgres": "In the Postgres database at `storage.url`."
           }
         }
       ]

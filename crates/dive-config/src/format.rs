@@ -2,7 +2,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item, Value};
 
-pub const CONFIG_FORMAT: u32 = 9;
+pub const CONFIG_FORMAT: u32 = 10;
 
 pub const CONFIG_FORMAT_OLDEST: u32 = 1;
 
@@ -22,6 +22,7 @@ const MIGRATIONS: &[Migration] = &[
     identity_section_added,
     http_and_dev_identities_added,
     project_isolate_added,
+    postgres_and_catalog_added,
 ];
 
 const RETIRED_ROLES: &[&str] = &["embedder", "use_case_solver"];
@@ -84,6 +85,10 @@ fn http_and_dev_identities_added(_doc: &mut DocumentMut) -> Result<Vec<String>, 
 }
 
 fn project_isolate_added(_doc: &mut DocumentMut) -> Result<Vec<String>, String> {
+    Ok(Vec::new())
+}
+
+fn postgres_and_catalog_added(_doc: &mut DocumentMut) -> Result<Vec<String>, String> {
     Ok(Vec::new())
 }
 

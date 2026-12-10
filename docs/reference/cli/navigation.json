@@ -105,6 +105,13 @@
     "root": "reference/cli/shape"
   },
   {
+    "group": "dive store",
+    "pages": [
+      "reference/cli/store/migrate"
+    ],
+    "root": "reference/cli/store"
+  },
+  {
     "group": "dive config",
     "pages": [
       "reference/cli/config/show",
