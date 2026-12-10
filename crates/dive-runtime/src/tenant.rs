@@ -36,7 +36,7 @@ impl TenantCatalog {
 }
 
 #[derive(Debug, Clone)]
-enum Parsed {
+pub(crate) enum Parsed {
     Plan(Box<PlanDoc>),
     Agent(Box<AgentDoc>),
     Tool(Box<UserToolDoc>),
@@ -61,53 +61,43 @@ impl ParseCache {
             .parsed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        parsed.entry(key).or_insert_with(|| parse(version)).clone()
+        parsed
+            .entry(key)
+            .or_insert_with(|| {
+                parse(
+                    version.kind,
+                    &version.name,
+                    version.version,
+                    &version.source,
+                )
+            })
+            .clone()
     }
 }
 
-pub fn parse_definition(kind: Kind, name: &str, source: &str) -> Result<(), String> {
-    parse(&Version {
-        tenant: String::new(),
-        kind,
-        name: name.to_string(),
-        version: 0,
-        author: String::new(),
-        visibility: Default::default(),
-        created_at: 0,
-        source: source.to_string(),
-    })
-    .map(|_| ())
-}
-
-fn parse(version: &Version) -> Result<Parsed, String> {
-    let (parsed, named) = match version.kind {
+pub(crate) fn parse(kind: Kind, name: &str, version: u64, source: &str) -> Result<Parsed, String> {
+    let (parsed, named) = match kind {
         Kind::Plan => {
-            let doc = parse_plan_source(&version.source, &version.name)
-                .map_err(|error| error.to_string())?;
+            let doc = parse_plan_source(source, name).map_err(|error| error.to_string())?;
             validate_doc(&doc)?;
             let named = doc.identifier.clone();
             (Parsed::Plan(Box::new(doc)), named)
         }
         Kind::Agent => {
-            let mut doc = parse_agent_source(&version.source)?;
-            doc.source = AgentSource::Catalog {
-                version: version.version,
-            };
+            let mut doc = parse_agent_source(source)?;
+            doc.source = AgentSource::Catalog { version };
             let named = doc.name.clone();
             (Parsed::Agent(Box::new(doc)), named)
         }
         Kind::Tool => {
-            let doc = parse_tool_source(&version.source)?;
+            let doc = parse_tool_source(source)?;
             validate_tool(&doc)?;
             let named = doc.name.clone();
             (Parsed::Tool(Box::new(doc)), named)
         }
     };
-    if named != version.name {
-        return Err(format!(
-            "the {} file is named '{named}', not '{}'",
-            version.kind, version.name
-        ));
+    if named != name {
+        return Err(format!("the {kind} file is named '{named}', not '{name}'"));
     }
     Ok(parsed)
 }
@@ -144,21 +134,27 @@ pub async fn load(
             tenant.skipped.push(format!("{label}: {problem}"));
             continue;
         }
-        let parsed = cache.parse(version);
-        if parsed.is_ok() {
-            tenant
-                .versions
-                .insert((version.kind, version.name.clone()), version.version);
-        }
+        let parsed = match cache.parse(version) {
+            Ok(parsed) => parsed,
+            Err(problem) => {
+                tenant.skipped.push(format!("{label}: {problem}"));
+                continue;
+            }
+        };
         match parsed {
-            Err(problem) => tenant.skipped.push(format!("{label}: {problem}")),
-            Ok(Parsed::Plan(doc)) => tenant.plans.push(*doc),
-            Ok(Parsed::Agent(doc)) => tenant.agents.push(*doc),
-            Ok(Parsed::Tool(doc)) => match policy.refusal(tool_kind_of(&doc.kind)) {
-                Some(problem) => tenant.skipped.push(format!("{label}: {problem}")),
-                None => tenant.tools.push(*doc),
-            },
+            Parsed::Tool(doc) => {
+                if let Some(problem) = policy.refusal(tool_kind_of(&doc.kind)) {
+                    tenant.skipped.push(format!("{label}: {problem}"));
+                    continue;
+                }
+                tenant.tools.push(*doc);
+            }
+            Parsed::Plan(doc) => tenant.plans.push(*doc),
+            Parsed::Agent(doc) => tenant.agents.push(*doc),
         }
+        tenant
+            .versions
+            .insert((version.kind, version.name.clone()), version.version);
     }
     Ok(tenant)
 }

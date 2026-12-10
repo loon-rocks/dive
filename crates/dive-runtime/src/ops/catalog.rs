@@ -1,10 +1,9 @@
 use crate::runtime::Runtime;
-use dive_core::agent::doc::{global_fragments, parse_agent_source, validate_doc as agent_problems};
+use crate::tenant::{parse, Parsed};
+use dive_core::agent::doc::{global_fragments, validate_doc as agent_problems};
 use dive_core::catalog::{can_see, tool_kind_of, CatalogError, Kind, Principal, Saved, Version};
 use dive_core::pipeline::authoring::plan_problems;
-use dive_core::pipeline::doc::parse_plan_source;
 use dive_core::pipeline::stamped;
-use dive_core::user_tools::parse_tool_source;
 use serde::Serialize;
 use std::sync::Arc;
 
@@ -136,16 +135,6 @@ fn invalid(kind: Kind, problems: Vec<String>) -> CatalogFailure {
     CatalogFailure::Invalid { kind, problems }
 }
 
-fn named(kind: Kind, found: &str, name: &str) -> Result<(), CatalogFailure> {
-    if found == name {
-        return Ok(());
-    }
-    Err(invalid(
-        kind,
-        vec![format!("the file names the {kind} '{found}', not '{name}'")],
-    ))
-}
-
 async fn checked(
     runtime: &Arc<Runtime>,
     principal: &Principal,
@@ -153,12 +142,9 @@ async fn checked(
     name: &str,
     source: &str,
 ) -> Result<(), CatalogFailure> {
-    match kind {
-        Kind::Tool => {
-            let doc = parse_tool_source(source).map_err(|problem| invalid(kind, vec![problem]))?;
-            dive_core::user_tools::validate_tool(&doc)
-                .map_err(|problem| invalid(kind, vec![problem]))?;
-            named(kind, &doc.name, name)?;
+    let parsed = parse(kind, name, 0, source).map_err(|problem| invalid(kind, vec![problem]))?;
+    match parsed {
+        Parsed::Tool(doc) => {
             if doc.generated.is_some() {
                 return Err(invalid(
                     kind,
@@ -169,9 +155,7 @@ async fn checked(
                 return Err(CatalogFailure::KindNotAllowed(problem));
             }
         }
-        Kind::Agent => {
-            let doc = parse_agent_source(source).map_err(|problem| invalid(kind, vec![problem]))?;
-            named(kind, &doc.name, name)?;
+        Parsed::Agent(doc) => {
             let fragments = global_fragments();
             let names: Vec<&str> = fragments.keys().copied().collect();
             let problems = agent_problems(&doc, &names);
@@ -179,12 +163,7 @@ async fn checked(
                 return Err(invalid(kind, problems));
             }
         }
-        Kind::Plan => {
-            let doc = parse_plan_source(source, name)
-                .map_err(|error| invalid(kind, vec![error.to_string()]))?;
-            dive_core::pipeline::doc::validate_doc(&doc)
-                .map_err(|problem| invalid(kind, vec![problem]))?;
-            named(kind, &doc.identifier, name)?;
+        Parsed::Plan(doc) => {
             let view = runtime
                 .for_tenant(&principal.tenant, &principal.sub)
                 .await?;
@@ -219,17 +198,12 @@ pub async fn save(
         return Err(CatalogFailure::NameTaken(problem));
     }
     checked(runtime, principal, kind, name, source).await?;
-    let format = match kind {
-        Kind::Plan => dive_core::format::Kind::Plan,
-        Kind::Agent => dive_core::format::Kind::Agent,
-        Kind::Tool => dive_core::format::Kind::Tool,
-    };
     Ok(catalog
         .save(
             &principal.tenant,
             kind,
             name,
-            &stamped(source, format),
+            &stamped(source, kind.format()),
             &principal.sub,
         )
         .await?)

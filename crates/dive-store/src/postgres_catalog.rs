@@ -69,7 +69,7 @@ async fn bump(tx: &mut Tx, tenant: &str) -> Result<u64, CatalogError> {
     Ok(revision as u64)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn point(
     tx: &mut Tx,
     revision: u64,

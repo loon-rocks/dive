@@ -26,6 +26,14 @@ impl Kind {
     pub fn parse(text: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.as_str() == text)
     }
+
+    pub fn format(self) -> crate::format::Kind {
+        match self {
+            Kind::Plan => crate::format::Kind::Plan,
+            Kind::Agent => crate::format::Kind::Agent,
+            Kind::Tool => crate::format::Kind::Tool,
+        }
+    }
 }
 
 impl std::fmt::Display for Kind {
@@ -215,7 +223,7 @@ impl Target {
                 &self.principal.tenant,
                 kind,
                 name,
-                source,
+                &crate::pipeline::stamped(source, kind.format()),
                 &self.principal.sub,
             )
             .await

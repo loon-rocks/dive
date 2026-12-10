@@ -212,8 +212,6 @@ pub struct RunStarted {
     pub catalog: Option<CatalogPin>,
 }
 
-/// The tenant catalog a run started against: the revision it read, and the
-/// definitions it left out and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogPin {
     pub revision: u64,

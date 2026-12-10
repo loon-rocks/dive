@@ -630,11 +630,7 @@ impl Pipeline {
             return refusal;
         }
         match target
-            .save(
-                crate::catalog::Kind::Plan,
-                &doc.identifier,
-                &stamped(yaml, crate::format::Kind::Plan),
-            )
+            .save(crate::catalog::Kind::Plan, &doc.identifier, yaml)
             .await
         {
             Ok(saved) => json!({
@@ -667,11 +663,7 @@ impl Pipeline {
         }
         let name = format!("{USER_TOOL_PREFIX}{}", doc.name);
         match target
-            .save(
-                crate::catalog::Kind::Tool,
-                &doc.name,
-                &stamped(yaml, crate::format::Kind::Tool),
-            )
+            .save(crate::catalog::Kind::Tool, &doc.name, yaml)
             .await
         {
             Ok(saved) => {
@@ -692,11 +684,7 @@ impl Pipeline {
             return refusal;
         }
         match target
-            .save(
-                crate::catalog::Kind::Agent,
-                &doc.name,
-                &stamped(yaml, crate::format::Kind::Agent),
-            )
+            .save(crate::catalog::Kind::Agent, &doc.name, yaml)
             .await
         {
             Ok(saved) => {

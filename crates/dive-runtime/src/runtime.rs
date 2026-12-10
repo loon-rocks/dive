@@ -46,6 +46,7 @@ pub struct Runtime {
     origin: std::sync::OnceLock<crate::identity::RunOrigin>,
     workspace: Workspace,
     workspace_root: PathBuf,
+    postgres: Arc<std::sync::OnceLock<Arc<dive_store::PgStore>>>,
     catalog: Option<Arc<dyn dive_core::catalog::Catalog>>,
     parse_cache: Arc<crate::tenant::ParseCache>,
     tenant: Option<Arc<crate::tenant::TenantCatalog>>,
@@ -253,11 +254,12 @@ impl Runtime {
             origin: std::sync::OnceLock::new(),
             workspace_root: absolute_root(&workspace),
             workspace,
+            postgres: Arc::default(),
             catalog: None,
             parse_cache: Arc::default(),
             tenant: None,
         };
-        runtime.catalog = open_catalog(&runtime.config, &runtime.options)?;
+        runtime.catalog = runtime.open_catalog()?;
         runtime.drafted = Arc::new(runtime.build_drafted());
         Ok(runtime)
     }
@@ -270,8 +272,6 @@ impl Runtime {
         self.tenant.as_ref()
     }
 
-    /// The names the deployment's own `.dive/`, packs and built-ins already
-    /// use, which no tenant definition may take.
     pub fn shared_names(&self) -> Result<dive_core::catalog::Shared> {
         use dive_core::catalog::Kind;
         let mut shared = dive_core::catalog::Shared::default();
@@ -293,10 +293,6 @@ impl Runtime {
         }
     }
 
-    /// This runtime as one tenant's run sees it: the shared definitions
-    /// plus the tenant's live catalog, read once, with saves going to the
-    /// tenant's catalog. Without a catalog, or outside serve mode, the
-    /// shared runtime itself.
     pub async fn for_tenant(self: &Arc<Self>, tenant: &str, sub: &str) -> Result<Arc<Runtime>> {
         let Some(catalog) = self.catalog.clone() else {
             return Ok(self.clone());
@@ -339,6 +335,7 @@ impl Runtime {
             origin: self.origin.clone(),
             workspace: self.workspace.clone(),
             workspace_root: self.workspace_root.clone(),
+            postgres: self.postgres.clone(),
             catalog: self.catalog.clone(),
             parse_cache: self.parse_cache.clone(),
             tenant: Some(tenant),
@@ -434,7 +431,36 @@ impl Runtime {
 
     /// Open the configured runtime-state store.
     pub fn store(&self) -> Result<Arc<dyn Store>> {
+        if storage_backend(&self.config, &self.options)? == dive_config::StorageBackend::Postgres {
+            return Ok(self.postgres()?);
+        }
         open_store(&self.config, &self.options, &self.identity())
+    }
+
+    fn postgres(&self) -> Result<Arc<dive_store::PgStore>> {
+        if let Some(store) = self.postgres.get() {
+            return Ok(store.clone());
+        }
+        let store = dive_store::PgStore::open(&postgres_settings(&self.config)?)
+            .map_err(anyhow::Error::msg)?;
+        Ok(self.postgres.get_or_init(|| Arc::new(store)).clone())
+    }
+
+    fn open_catalog(&self) -> Result<Option<Arc<dyn dive_core::catalog::Catalog>>> {
+        Ok(match self.config.catalog.backend {
+            dive_config::CatalogBackend::None => None,
+            dive_config::CatalogBackend::Memory => Some(Arc::new(dive_store::MemoryCatalog::new())),
+            dive_config::CatalogBackend::Postgres => {
+                if storage_backend(&self.config, &self.options)?
+                    != dive_config::StorageBackend::Postgres
+                {
+                    anyhow::bail!(
+                        "[catalog].backend is postgres, which needs [storage].backend = \"postgres\""
+                    );
+                }
+                Some(Arc::new(dive_store::PgCatalog::new(self.postgres()?)))
+            }
+        })
     }
 
     pub fn options(&self) -> &RuntimeOptions {
@@ -1027,26 +1053,6 @@ pub fn open_files(
     ))
 }
 
-fn open_catalog(
-    config: &dive_config::Config,
-    options: &RuntimeOptions,
-) -> Result<Option<Arc<dyn dive_core::catalog::Catalog>>> {
-    Ok(match config.catalog.backend {
-        dive_config::CatalogBackend::None => None,
-        dive_config::CatalogBackend::Memory => Some(Arc::new(dive_store::MemoryCatalog::new())),
-        dive_config::CatalogBackend::Postgres => {
-            if storage_backend(config, options)? != dive_config::StorageBackend::Postgres {
-                anyhow::bail!(
-                    "[catalog].backend is postgres, which needs [storage].backend = \"postgres\""
-                );
-            }
-            let store = dive_store::PgStore::open(&postgres_settings(config)?)
-                .map_err(anyhow::Error::msg)?;
-            Some(Arc::new(dive_store::PgCatalog::new(Arc::new(store))))
-        }
-    })
-}
-
 pub fn postgres_settings(config: &dive_config::Config) -> Result<dive_store::PgSettings> {
     if let Some(missing) = config.storage.missing_env.first() {
         anyhow::bail!(
@@ -1064,9 +1070,6 @@ pub fn postgres_settings(config: &dive_config::Config) -> Result<dive_store::PgS
     })
 }
 
-/// Bring the Postgres schema up to the one this binary needs, under an
-/// advisory lock so replicas starting together migrate once. Does nothing
-/// for the other backends.
 pub async fn migrate_store(config: &dive_config::Config, options: &RuntimeOptions) -> Result<()> {
     if storage_backend(config, options)? != dive_config::StorageBackend::Postgres {
         return Ok(());
