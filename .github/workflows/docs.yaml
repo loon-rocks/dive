@@ -1,0 +1,77 @@
+name: Docs
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - ".github/workflows/docs.yaml"
+  pull_request:
+    paths:
+      - "docs/**"
+      - ".github/workflows/docs.yaml"
+
+permissions:
+  contents: read
+
+jobs:
+  generated:
+    name: Check generated references
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_TERM_COLOR: always
+      DIVE_SECRET_STORE: none
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install OpenSSL dev
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
+
+      - uses: mozilla/sccache-action@v0.0.10
+      - uses: jdx/mise-action@v2
+        with:
+          experimental: true
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check generated reference pages
+        run: cargo test --locked -p dive-cli --bin dive docs_gen::tests
+
+      - name: Check committed OpenAPI document
+        run: cargo test --locked -p dive-cli --bin dive serve::openapi::tests::the_committed_openapi_document_matches_the_handlers
+
+  site:
+    name: Build docs site
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out Dive
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out site
+        uses: actions/checkout@v4
+        with:
+          repository: loon-rocks/site
+          path: site
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+
+      - name: Install site dependencies
+        working-directory: site
+        run: npm ci
+
+      - name: Build the site against this checkout's docs
+        working-directory: site
+        env:
+          DIVE_DOCS: ${{ github.workspace }}/docs
+        run: npm run build
