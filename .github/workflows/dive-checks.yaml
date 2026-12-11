@@ -94,7 +94,7 @@ jobs:
             dive plan validate "$plan"
           done
 
-  # The reviewer: dive_review_9000 wraps plan__dive_review_core (the
+  # Disabled for now (`if: false` below). The reviewer: dive_review_9000 wraps plan__dive_review_core (the
   # engine, also runnable locally over a worktree) and
   # plan__dive_review_thread_audit (thread transitions). Needs >= v0.11.0:
   # the plans read and sync findings as review threads via
