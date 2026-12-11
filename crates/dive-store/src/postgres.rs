@@ -17,6 +17,20 @@ pub const POSTGRES_SCHEMA: i64 = 2;
 
 type Tx = Transaction<'static, Postgres>;
 
+pub const SESSION_GRANTS: [(&str, &[&str]); 5] = [
+    ("sessions", &["SELECT", "INSERT", "UPDATE", "DELETE"]),
+    ("runs", &["SELECT", "INSERT", "UPDATE"]),
+    ("entries", &["SELECT", "INSERT"]),
+    ("spans", &["SELECT", "INSERT"]),
+    ("tool_shapes", &["SELECT", "INSERT", "UPDATE"]),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Missing {
+    pub role: String,
+    pub grants: Vec<(&'static str, &'static str)>,
+}
+
 pub struct PgStore {
     pool: PgPool,
     clock: Option<Clock>,
@@ -37,6 +51,14 @@ impl PgSettings {
             max_connections: 10,
             schema: None,
         }
+    }
+
+    pub async fn ping(&self) -> Result<(), StoreError> {
+        use sqlx::Connection;
+        let connection = sqlx::PgConnection::connect_with(&self.options()?)
+            .await
+            .map_err(db)?;
+        connection.close().await.map_err(db)
     }
 
     fn options(&self) -> Result<PgConnectOptions, StoreError> {
@@ -94,18 +116,43 @@ impl PgStore {
         self.check().await
     }
 
+    pub async fn schema(&self) -> Result<Option<i64>, StoreError> {
+        sqlx::query_scalar("select max(version) from _sqlx_migrations where success")
+            .fetch_one(&self.pool)
+            .await
+            .or_else(|e| match &e {
+                sqlx::Error::Database(inner) if inner.code().as_deref() == Some("42P01") => {
+                    Ok(None)
+                }
+                _ => Err(e),
+            })
+            .map_err(db)
+    }
+
+    pub async fn missing_grants(&self) -> Result<Missing, StoreError> {
+        let role: String = sqlx::query_scalar("select current_user::text")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db)?;
+        let mut grants = Vec::new();
+        for (table, privileges) in SESSION_GRANTS {
+            for privilege in privileges {
+                let granted: bool = sqlx::query_scalar("select has_table_privilege($1, $2)")
+                    .bind(table)
+                    .bind(*privilege)
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(db)?;
+                if !granted {
+                    grants.push((table, *privilege));
+                }
+            }
+        }
+        Ok(Missing { role, grants })
+    }
+
     pub async fn check(&self) -> Result<(), StoreError> {
-        let found: Option<i64> =
-            sqlx::query_scalar("select max(version) from _sqlx_migrations where success")
-                .fetch_one(&self.pool)
-                .await
-                .or_else(|e| match &e {
-                    sqlx::Error::Database(inner) if inner.code().as_deref() == Some("42P01") => {
-                        Ok(None)
-                    }
-                    _ => Err(e),
-                })
-                .map_err(db)?;
+        let found = self.schema().await?;
         match found {
             Some(POSTGRES_SCHEMA) => Ok(()),
             None => Err(StoreError(format!(

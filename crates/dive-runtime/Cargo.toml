@@ -63,6 +63,7 @@ fixtures = ["gix/revision"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+sqlx.workspace = true
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 futures.workspace = true
 gix = { version = "0.89", default-features = false, features = ["revision"] }

@@ -219,3 +219,52 @@ async fn an_unmigrated_or_newer_database_is_refused_naming_the_versions() {
     assert!(err.contains("schema 99"), "{err}");
     assert!(err.contains(&format!("({POSTGRES_SCHEMA})")), "{err}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_schema_reads_none_before_migrating_and_the_current_version_after() {
+    let Some(settings) = pg::fresh_schema().await else {
+        return;
+    };
+    let store = PgStore::open(&settings).unwrap();
+    assert_eq!(store.schema().await.unwrap(), None);
+    store.migrate().await.unwrap();
+    assert_eq!(store.schema().await.unwrap(), Some(POSTGRES_SCHEMA));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_grants_names_each_privilege_the_role_lacks() {
+    let Some((settings, store)) = migrated().await else {
+        return;
+    };
+    assert!(store.missing_grants().await.unwrap().grants.is_empty());
+    let schema = settings.schema.clone().unwrap();
+    let role = format!("r_{}", uuid::Uuid::new_v4().simple());
+    let admin = sqlx::PgPool::connect(&settings.url).await.unwrap();
+    for statement in [
+        format!("create role {role} nologin"),
+        format!("grant {role} to current_user"),
+        format!("grant usage on schema {schema} to {role}"),
+        format!("grant all on all tables in schema {schema} to {role}"),
+        format!("revoke insert on {schema}.entries from {role}"),
+        format!("revoke delete on {schema}.sessions from {role}"),
+    ] {
+        sqlx::query(&statement).execute(&admin).await.unwrap();
+    }
+    let separator = if settings.url.contains('?') { '&' } else { '?' };
+    let restricted = PgStore::open(&PgSettings {
+        url: format!("{}{separator}options=-c%20role%3D{role}", settings.url),
+        ..settings.clone()
+    })
+    .unwrap();
+    let missing = restricted.missing_grants().await.unwrap();
+    drop(restricted);
+    for statement in [format!("drop owned by {role}"), format!("drop role {role}")] {
+        let _ = sqlx::query(&statement).execute(&admin).await;
+    }
+    admin.close().await;
+    assert_eq!(missing.role, role);
+    assert_eq!(
+        missing.grants,
+        vec![("sessions", "DELETE"), ("entries", "INSERT")]
+    );
+}
