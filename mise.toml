@@ -44,8 +44,8 @@ description = "Delete build output in the target dir that no build used in the h
 run = "scripts/clean-target.sh"
 
 [tasks.run]
-description = "Run the dive binary (pass args after --)"
-run = "cargo run -p dive-cli --"
+description = "Run the dive binary (pass args after --), signed with $DIVE_DEV_SIGN_IDENTITY on macOS when it is set so the credential store trusts it across rebuilds"
+run = "scripts/cargo-signed.sh run -p dive-cli --"
 
 [tasks.review]
 description = "Review the working tree against the merge-base with a branch (default main) with the installed dive's dive_review_core plan, staging new files first; prints findings as JSON"
@@ -101,7 +101,9 @@ run = 'site="${DIVE_SITE:-$(dirname "$(git -C "{{config_root}}" rev-parse --path
 [tasks.shots]
 description = "Regenerate the workbench docs screenshots from docs/shots/ scenarios"
 run = "DIVE_UPDATE_SHOTS=1 cargo test -p dive-cli shots -- --nocapture"
+env = { DIVE_SECRET_STORE = "none" }
 
 [tasks."docs:generate"]
 description = "Regenerate the reference pages generated from code: the CLI, packs, control steps, built-in agents and built-in plans"
 run = "DIVE_UPDATE_DOCS=1 cargo test -p dive-cli docs_gen"
+env = { DIVE_SECRET_STORE = "none" }
