@@ -114,6 +114,7 @@ fn saving_writes_the_project_layer_and_keeps_its_comments() {
         &layers,
         &StorageEdit {
             state: Some(StorageBackend::File),
+            url: None,
             data_dir: Some("~/elsewhere".into()),
             files: Some(s3_edit()),
         },
@@ -273,4 +274,142 @@ async fn a_probe_writes_reads_and_deletes_in_a_real_bucket() {
     };
     let probe = probe_with(&edit, &secrets).await;
     assert!(probe.ok, "{probe:?}");
+}
+
+#[test]
+fn the_postgres_url_shows_its_secret_and_where_it_was_set() {
+    let global =
+        "version = 5\n\n[storage]\nbackend = \"postgres\"\nurl = \"${DIVE_POSTGRES_URL}\"\n";
+    let (_dir, layers) = layers(global, None);
+    let view = view_layers(&layers, &resolver());
+    assert_eq!(view.state, StorageBackend::Postgres);
+    assert_eq!(view.url_origin, Some(Origin::Global));
+    let url = view.url.unwrap();
+    assert_eq!(url.names, vec![POSTGRES_URL_NAME.to_string()]);
+    assert_eq!(url.state, KeyState::Missing);
+    let set = MemorySecrets::store().with(POSTGRES_URL_NAME, "postgres://x");
+    let view = view_layers(&layers, &set);
+    assert_eq!(view.url.unwrap().state, KeyState::Set);
+}
+
+#[test]
+fn saving_writes_the_postgres_url_and_a_cleared_url_is_removed() {
+    let (_dir, layers) = layers("version = 5\n", None);
+    let reference = format!("${{{POSTGRES_URL_NAME}}}");
+    save_in(
+        &layers,
+        &StorageEdit {
+            state: Some(StorageBackend::Postgres),
+            url: Some(reference.clone()),
+            ..StorageEdit::default()
+        },
+    )
+    .unwrap();
+    let written = text(&layers);
+    assert!(written.contains("backend = \"postgres\""), "{written}");
+    assert!(
+        written.contains(&format!("url = \"{reference}\"")),
+        "{written}"
+    );
+    save_in(
+        &layers,
+        &StorageEdit {
+            state: Some(StorageBackend::File),
+            ..StorageEdit::default()
+        },
+    )
+    .unwrap();
+    assert!(!text(&layers).contains("url"), "{}", text(&layers));
+}
+
+#[tokio::test]
+async fn a_postgres_probe_names_an_unset_url_secret() {
+    let probe = probe_postgres_with("${DIVE_POSTGRES_URL}", &MemorySecrets::store()).await;
+    assert!(!probe.ok);
+    assert!(
+        probe.error.as_deref().unwrap().contains(POSTGRES_URL_NAME),
+        "{probe:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_postgres_probe_reports_a_refused_connection() {
+    let probe =
+        probe_postgres_with("postgres://dive@127.0.0.1:1/dive", &MemorySecrets::store()).await;
+    assert!(!probe.ok);
+    assert_eq!(probe.schema, None);
+    let error = probe.error.unwrap();
+    assert!(!error.contains("no answer"), "{error}");
+    assert!(probe.millis < 5_000, "{}", probe.millis);
+}
+
+#[test]
+fn missing_grants_read_as_what_the_role_cannot_do() {
+    let missing = dive_store::Missing {
+        role: "dive_desktop".into(),
+        grants: vec![("entries", "INSERT")],
+    };
+    assert_eq!(lacking(&missing), "dive_desktop can't insert into entries");
+    let missing = dive_store::Missing {
+        role: "dive_desktop".into(),
+        grants: vec![
+            ("sessions", "DELETE"),
+            ("runs", "UPDATE"),
+            ("entries", "SELECT"),
+        ],
+    };
+    assert_eq!(
+        lacking(&missing),
+        "dive_desktop can't delete from sessions, update runs or read entries"
+    );
+}
+
+async fn probe_schema(migrate: bool) -> Option<PostgresProbe> {
+    let Ok(url) = std::env::var("DIVE_TEST_POSTGRES_URL") else {
+        return None;
+    };
+    let schema = format!("t_{}", uuid::Uuid::new_v4().simple());
+    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::query(&format!("create schema {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+    if migrate {
+        let store = dive_store::PgStore::open(&dive_store::PgSettings {
+            schema: Some(schema.clone()),
+            ..dive_store::PgSettings::new(&url)
+        })
+        .unwrap();
+        store.migrate().await.unwrap();
+    }
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let scoped = format!("{url}{separator}options=-c%20search_path%3D{schema}");
+    Some(probe_postgres_with(&scoped, &MemorySecrets::store()).await)
+}
+
+#[tokio::test]
+async fn a_postgres_probe_passes_a_migrated_database_and_names_its_schema() {
+    let Some(probe) = probe_schema(true).await else {
+        return;
+    };
+    assert!(probe.ok, "{probe:?}");
+    assert_eq!(probe.schema, Some(dive_store::POSTGRES_SCHEMA));
+}
+
+#[tokio::test]
+async fn a_postgres_probe_refuses_a_database_with_no_dive_schema() {
+    let Some(probe) = probe_schema(false).await else {
+        return;
+    };
+    assert!(!probe.ok);
+    assert_eq!(probe.schema, None);
+    assert!(
+        probe
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("dive store migrate"),
+        "{probe:?}"
+    );
 }

@@ -44,6 +44,25 @@ DIVE_STORAGE=postgres dive store migrate
 
 Every other command that opens the store checks the schema and refuses a database that has none, or one newer than it reads, naming both versions.
 
+## A role for everyone else
+
+Only the role that migrates needs to create tables. Every other process, `dive` on a laptop or the desktop app included, can use a role with just these privileges:
+
+| Table | Privileges |
+| --- | --- |
+| `sessions` | select, insert, update, delete |
+| `runs` | select, insert, update |
+| `entries` | select, insert |
+| `spans` | select, insert |
+| `tool_shapes` | select, insert, update |
+
+```sql
+grant select, insert, update, delete on sessions to dive_app;
+grant select, insert, update on runs, tool_shapes to dive_app;
+grant select, insert on entries, spans to dive_app;
+grant select on _sqlx_migrations to dive_app;
+```
+
 ## How it behaves
 
 - **Leases use the database's clock.** A run's lease expires 30 seconds after its last renewal by Postgres's `now()`, so replicas with drifting clocks agree on which runs have stopped.
