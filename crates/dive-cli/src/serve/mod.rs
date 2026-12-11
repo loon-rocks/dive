@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod catalog;
 pub mod dev_key;
 pub mod error;
 pub mod limits;
@@ -12,7 +13,7 @@ mod tests;
 
 use anyhow::{bail, Context, Result};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::Router;
 use dive_core::Store;
 use dive_runtime::ops::run::RunControl;
@@ -61,6 +62,16 @@ struct Live {
 }
 
 impl AppState {
+    pub async fn tenant_view(
+        &self,
+        claims: &auth::Claims,
+    ) -> Result<Arc<Runtime>, error::ServeError> {
+        self.runtime
+            .for_tenant(&claims.tenant, &claims.sub)
+            .await
+            .map_err(error::ServeError::Internal)
+    }
+
     pub fn new(
         runtime: Arc<Runtime>,
         store: Arc<dyn Store>,
@@ -205,7 +216,16 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/plans/{plan}/runs", post(plans::start))
         .route("/v1/runs/{run}", get(runs::show))
         .route("/v1/runs/{run}/entries", get(stream::entries))
-        .route("/v1/runs/{run}/cancel", post(runs::cancel));
+        .route("/v1/runs/{run}/cancel", post(runs::cancel))
+        .route("/v1/catalog", get(catalog::list))
+        .route(
+            "/v1/catalog/{kind}/{name}",
+            get(catalog::show)
+                .put(catalog::save)
+                .delete(catalog::remove),
+        )
+        .route("/v1/catalog/{kind}/{name}/versions", get(catalog::versions))
+        .route("/v1/catalog/{kind}/{name}/live", put(catalog::set_live));
     if state.docs {
         router = router
             .route("/openapi.json", get(openapi::deployment))

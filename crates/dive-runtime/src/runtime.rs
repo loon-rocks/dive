@@ -46,6 +46,10 @@ pub struct Runtime {
     origin: std::sync::OnceLock<crate::identity::RunOrigin>,
     workspace: Workspace,
     workspace_root: PathBuf,
+    postgres: Arc<std::sync::OnceLock<Arc<dive_store::PgStore>>>,
+    catalog: Option<Arc<dyn dive_core::catalog::Catalog>>,
+    parse_cache: Arc<crate::tenant::ParseCache>,
+    tenant: Option<Arc<crate::tenant::TenantCatalog>>,
 }
 
 impl Runtime {
@@ -174,9 +178,12 @@ impl Runtime {
                 .isolated(self.config.project.isolate),
         ))
         .with_token_origins(self.config.http.token_origins.clone());
-        match self.mode() {
-            Mode::Local => drafted,
-            Mode::Serve => drafted.without_drafting().with_clean_env(true),
+        match (self.mode(), &self.tenant) {
+            (Mode::Local, _) => drafted,
+            (Mode::Serve, Some(tenant)) => drafted
+                .with_catalog(tenant.target.clone())
+                .with_clean_env(true),
+            (Mode::Serve, None) => drafted.without_drafting().with_clean_env(true),
         }
     }
 
@@ -247,9 +254,94 @@ impl Runtime {
             origin: std::sync::OnceLock::new(),
             workspace_root: absolute_root(&workspace),
             workspace,
+            postgres: Arc::default(),
+            catalog: None,
+            parse_cache: Arc::default(),
+            tenant: None,
         };
+        runtime.catalog = runtime.open_catalog()?;
         runtime.drafted = Arc::new(runtime.build_drafted());
         Ok(runtime)
+    }
+
+    pub fn catalog(&self) -> Option<Arc<dyn dive_core::catalog::Catalog>> {
+        self.catalog.clone()
+    }
+
+    pub fn tenant(&self) -> Option<&Arc<crate::tenant::TenantCatalog>> {
+        self.tenant.as_ref()
+    }
+
+    pub fn shared_names(&self) -> Result<dive_core::catalog::Shared> {
+        use dive_core::catalog::Kind;
+        let mut shared = dive_core::catalog::Shared::default();
+        for doc in self.shared_plan_docs().docs {
+            shared.insert(Kind::Plan, doc.identifier);
+        }
+        for doc in self.shared_tool_docs()?.user {
+            shared.insert(Kind::Tool, doc.name);
+        }
+        for doc in self.shared_agent_set().iter() {
+            shared.insert(Kind::Agent, doc.name);
+        }
+        Ok(shared)
+    }
+
+    pub fn catalog_policy(&self) -> dive_core::catalog::Policy {
+        dive_core::catalog::Policy {
+            tool_kinds: self.config.catalog.tool_kinds.clone(),
+        }
+    }
+
+    pub async fn for_tenant(self: &Arc<Self>, tenant: &str, sub: &str) -> Result<Arc<Runtime>> {
+        let Some(catalog) = self.catalog.clone() else {
+            return Ok(self.clone());
+        };
+        if self.mode() != Mode::Serve {
+            return Ok(self.clone());
+        }
+        let principal = dive_core::catalog::Principal {
+            tenant: tenant.to_string(),
+            sub: sub.to_string(),
+        };
+        let loaded = crate::tenant::load(
+            catalog,
+            &self.parse_cache,
+            principal,
+            self.shared_names()?,
+            self.catalog_policy(),
+        )
+        .await?;
+        for skipped in &loaded.skipped {
+            tracing::warn!(tenant, "skipping a catalog definition — {skipped}");
+        }
+        Ok(Arc::new(self.scoped_to(Arc::new(loaded))))
+    }
+
+    fn scoped_to(&self, tenant: Arc<crate::tenant::TenantCatalog>) -> Runtime {
+        let mut scoped = Runtime {
+            config: self.config.clone(),
+            registry: self.registry.clone(),
+            files: self.files.clone(),
+            router: self.router.clone(),
+            usage: self.usage.clone(),
+            plans_warned: std::sync::atomic::AtomicBool::new(true),
+            drafted: self.drafted.clone(),
+            packs: self.packs.clone(),
+            options: self.options.clone(),
+            project: self.project.clone(),
+            root: self.root.clone(),
+            identity: self.identity.clone(),
+            origin: self.origin.clone(),
+            workspace: self.workspace.clone(),
+            workspace_root: self.workspace_root.clone(),
+            postgres: self.postgres.clone(),
+            catalog: self.catalog.clone(),
+            parse_cache: self.parse_cache.clone(),
+            tenant: Some(tenant),
+        };
+        scoped.drafted = Arc::new(scoped.build_drafted());
+        scoped
     }
 
     pub fn host(&self) -> Host {
@@ -339,7 +431,36 @@ impl Runtime {
 
     /// Open the configured runtime-state store.
     pub fn store(&self) -> Result<Arc<dyn Store>> {
+        if storage_backend(&self.config, &self.options)? == dive_config::StorageBackend::Postgres {
+            return Ok(self.postgres()?);
+        }
         open_store(&self.config, &self.options, &self.identity())
+    }
+
+    fn postgres(&self) -> Result<Arc<dive_store::PgStore>> {
+        if let Some(store) = self.postgres.get() {
+            return Ok(store.clone());
+        }
+        let store = dive_store::PgStore::open(&postgres_settings(&self.config)?)
+            .map_err(anyhow::Error::msg)?;
+        Ok(self.postgres.get_or_init(|| Arc::new(store)).clone())
+    }
+
+    fn open_catalog(&self) -> Result<Option<Arc<dyn dive_core::catalog::Catalog>>> {
+        Ok(match self.config.catalog.backend {
+            dive_config::CatalogBackend::None => None,
+            dive_config::CatalogBackend::Memory => Some(Arc::new(dive_store::MemoryCatalog::new())),
+            dive_config::CatalogBackend::Postgres => {
+                if storage_backend(&self.config, &self.options)?
+                    != dive_config::StorageBackend::Postgres
+                {
+                    anyhow::bail!(
+                        "[catalog].backend is postgres, which needs [storage].backend = \"postgres\""
+                    );
+                }
+                Some(Arc::new(dive_store::PgCatalog::new(self.postgres()?)))
+            }
+        })
     }
 
     pub fn options(&self) -> &RuntimeOptions {
@@ -423,6 +544,14 @@ impl Runtime {
     }
 
     pub fn tool_docs(&self) -> Result<dive_core::user_tools::ToolDocs> {
+        let mut docs = self.shared_tool_docs()?;
+        if let Some(tenant) = &self.tenant {
+            docs.user.extend(tenant.tools.iter().cloned());
+        }
+        Ok(docs)
+    }
+
+    fn shared_tool_docs(&self) -> Result<dive_core::user_tools::ToolDocs> {
         let dirs = self.tool_dirs();
         let builtins = dive_core::user_tools::load_builtin_tools().map_err(anyhow::Error::msg)?;
         let overrides = dive_core::user_tools::load_user_tools(
@@ -577,13 +706,22 @@ impl Runtime {
     }
 
     pub fn agent_set(&self) -> dive_core::agent::doc::AgentSet {
+        let tenant = self
+            .tenant
+            .iter()
+            .flat_map(|tenant| tenant.agents.iter().cloned());
+        self.shared_agent_set()
+            .with_packs(tenant)
+            .with_drafted(self.drafted.agents())
+    }
+
+    fn shared_agent_set(&self) -> dive_core::agent::doc::AgentSet {
         let sources = crate::workbench::agents::builtin_sources();
         let (set, errors) = dive_core::agent::doc::AgentSet::load(&sources, &self.agent_dirs());
         for error in errors {
             tracing::warn!("skipping agent file — {error}");
         }
         set.with_packs(self.packs.agents().cloned())
-            .with_drafted(self.drafted.agents())
     }
 
     pub fn drafted(&self) -> Arc<dive_core::pipeline::Drafted> {
@@ -647,6 +785,18 @@ impl Runtime {
     /// The plan catalog. Files that fail to load stay in `skipped` and are
     /// warned about here — a broken plan never takes the command down.
     pub fn plan_docs(&self) -> LoadedPlans {
+        let mut loaded = self.shared_plan_docs();
+        if let Some(tenant) = &self.tenant {
+            for doc in &tenant.plans {
+                if !loaded.docs.iter().any(|d| d.identifier == doc.identifier) {
+                    loaded.docs.push(doc.clone());
+                }
+            }
+        }
+        loaded
+    }
+
+    fn shared_plan_docs(&self) -> LoadedPlans {
         let dirs = self.plan_dirs();
         let mut loaded = dive_core::pipeline::doc::load_plan_docs(&dirs);
         dive_core::pipeline::doc::add_builtin_plans(
@@ -920,9 +1070,6 @@ pub fn postgres_settings(config: &dive_config::Config) -> Result<dive_store::PgS
     })
 }
 
-/// Bring the Postgres schema up to the one this binary needs, under an
-/// advisory lock so replicas starting together migrate once. Does nothing
-/// for the other backends.
 pub async fn migrate_store(config: &dive_config::Config, options: &RuntimeOptions) -> Result<()> {
     if storage_backend(config, options)? != dive_config::StorageBackend::Postgres {
         return Ok(());

@@ -1,0 +1,47 @@
+---
+title: "builtin__save_plan"
+sidebarTitle: "builtin__save_plan"
+description: "Checks a plan file the way builtin__check_plan does and saves it as a new version of the plan in this deployment's tenant catalog, so later runs can call it as plan__<identifier>."
+playground: "none"
+keywords: ["builtin__save_plan"]
+---
+
+Only available in dive serve with a tenant catalog.
+
+| Available to | Effect |
+| --- | --- |
+| Any agent or plan step | Has side effects |
+
+## Input
+
+<ParamField body="yaml" type="string" required>
+  The whole plan file
+</ParamField>
+
+## Output
+
+<ResponseField name="error" type="string">
+</ResponseField>
+
+<ResponseField name="problems" type="string[]">
+</ResponseField>
+
+<ResponseField name="revision" type="integer">
+</ResponseField>
+
+<ResponseField name="saved" type="string">
+</ResponseField>
+
+<ResponseField name="version" type="integer">
+</ResponseField>
+
+<RequestExample>
+
+```yaml Plan step
+- id: E1
+  tool_name: builtin__save_plan
+  input:
+    yaml: "{{input.yaml}}"
+```
+
+</RequestExample>

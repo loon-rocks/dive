@@ -711,6 +711,7 @@ async fn the_reaper_ends_a_run_whose_writer_went_away() {
                 trace_id: None,
                 plan: None,
                 synthetic: false,
+                catalog: None,
             },
         })
         .await
@@ -836,4 +837,368 @@ async fn the_token_an_http_tool_receives_never_reaches_the_entries() {
     let entries = h.state.store.load_entries(session, None).await.unwrap();
     let logged = serde_json::to_string(&entries).unwrap();
     assert!(!logged.contains(&token) && !logged.contains(MARKER));
+}
+
+fn catalog_harness(tool_kinds: Option<Vec<&str>>) -> Harness {
+    harness_with(8, 8, |_, _, config| {
+        config.catalog.backend = dive_config::CatalogBackend::Memory;
+        config.catalog.tool_kinds =
+            tool_kinds.map(|kinds| kinds.into_iter().map(String::from).collect());
+    })
+}
+
+fn shout_tool(name: &str, word: &str) -> String {
+    format!(
+        "version: 5\nname: {name}\ndescription: Says a word.\nkind: exec\ncommand: bash\nargs: [\"-c\", \"echo '{{\\\"said\\\": \\\"{word}\\\"}}'\"]\ninput_schema: {{type: object}}\n"
+    )
+}
+
+fn loud_plan(tool: &str) -> String {
+    format!(
+        "version: 3\nidentifier: loud\nname: Loud\ndescription: Says something.\nsteps:\n- id: a\n  tool_name: user__{tool}\n  input: {{}}\nfinish:\n  output:\n    said: '{{{{a.said}}}}'\n"
+    )
+}
+
+impl Harness {
+    fn writer(&self, tenant: &str) -> String {
+        self.token_with(
+            None,
+            tenant,
+            "catalog:read catalog:write plans:read",
+            json!({}),
+        )
+    }
+
+    async fn put(&self, path: &str, token: &str, body: Value) -> (StatusCode, Value) {
+        self.send(
+            Request::put(path)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+    }
+
+    async fn delete(&self, path: &str, token: &str) -> (StatusCode, Value) {
+        self.send(
+            Request::delete(path)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+    }
+
+    async fn save(
+        &self,
+        tenant: &str,
+        kind: &str,
+        name: &str,
+        source: &str,
+    ) -> (StatusCode, Value) {
+        let token = self.writer(tenant);
+        self.put(
+            &format!("/v1/catalog/{kind}/{name}"),
+            &token,
+            json!({ "source": source }),
+        )
+        .await
+    }
+
+    async fn run_result(&self, plan: &str, tenant: &str) -> Value {
+        let (status, started) = self.start(plan, tenant, json!({})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        let body = self
+            .finished(started["run_id"].as_str().unwrap(), tenant)
+            .await;
+        assert_eq!(body["status"], "completed", "{body}");
+        body["result"].clone()
+    }
+}
+
+#[tokio::test]
+async fn a_tenants_saved_tool_and_plan_run_for_it_and_no_other_tenant_sees_them() {
+    let h = catalog_harness(None);
+    let (status, saved) = h
+        .save("acme", "tool", "shout", &shout_tool("shout", "hi"))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    assert_eq!(
+        (saved["version"].as_u64(), saved["revision"].as_u64()),
+        (Some(1), Some(1))
+    );
+    let (status, saved) = h.save("acme", "plan", "loud", &loud_plan("shout")).await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+
+    let (_, listed) = h.get("/v1/plans", &h.writer("acme")).await;
+    let loud = listed["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plan| plan["identifier"] == "loud")
+        .cloned()
+        .unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!(loud["catalog_version"], 1);
+    let stamp = listed["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plan| plan["identifier"] == "stamp")
+        .unwrap();
+    assert!(stamp.get("catalog_version").is_none());
+
+    assert_eq!(h.run_result("loud", "acme").await["said"], "hi");
+
+    let (_, theirs) = h.get("/v1/plans", &h.writer("globex")).await;
+    assert!(!theirs["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|plan| plan["identifier"] == "loud"));
+    let (status, refused) = h.start("loud", "globex", json!({})).await;
+    assert_eq!(
+        (status, code(&refused)),
+        (StatusCode::NOT_FOUND, "not_found")
+    );
+    let (_, catalog) = h.get("/v1/catalog", &h.writer("globex")).await;
+    assert_eq!(catalog["definitions"], json!([]), "{catalog}");
+    let (status, _) = h.get("/v1/catalog/tool/shout", &h.writer("globex")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (_, mine) = h.get("/v1/catalog?kind=tool", &h.writer("acme")).await;
+    assert_eq!(mine["revision"], 2);
+    assert_eq!(mine["definitions"][0]["name"], "shout");
+    assert_eq!(mine["definitions"][0]["author"], "ada@example.com");
+    let (_, shown) = h.get("/v1/catalog/tool/shout", &h.writer("acme")).await;
+    assert!(shown["source"].as_str().unwrap().contains("Says a word."));
+}
+
+#[tokio::test]
+async fn a_run_records_the_catalog_revision_it_started_with() {
+    let h = catalog_harness(None);
+    h.save("acme", "tool", "shout", &shout_tool("shout", "hi"))
+        .await;
+    h.save("acme", "plan", "loud", &loud_plan("shout")).await;
+    let (_, started) = h.start("loud", "acme", json!({})).await;
+    let body = h
+        .finished(started["run_id"].as_str().unwrap(), "acme")
+        .await;
+    let entries = h
+        .state
+        .store
+        .load_entries(body["session_id"].as_str().unwrap(), None)
+        .await
+        .unwrap();
+    let dive_core::store::EntryBody::RunStarted(run) = &entries[0].body else {
+        panic!("{:?}", entries[0].body);
+    };
+    assert_eq!(run.catalog.as_ref().map(|pin| pin.revision), Some(2));
+}
+
+#[tokio::test]
+async fn names_the_deployment_already_uses_are_refused_as_name_taken() {
+    let h = catalog_harness(None);
+    let (status, body) = h
+        .save("acme", "tool", "stamp", &shout_tool("stamp", "no"))
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "name_taken"),
+        "{body}"
+    );
+    let (status, body) = h
+        .save(
+            "acme",
+            "plan",
+            "stamp",
+            &loud_plan("stamp").replace("loud", "stamp"),
+        )
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "name_taken"),
+        "{body}"
+    );
+    let (status, body) = h
+        .save("acme", "tool", "other", &shout_tool("shout", "no"))
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "invalid_input"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn a_plan_naming_a_tool_that_does_not_exist_is_refused_with_its_problems() {
+    let h = catalog_harness(None);
+    let (status, body) = h.save("acme", "plan", "loud", &loud_plan("missing")).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "invalid_input"),
+        "{body}"
+    );
+    assert!(
+        body["error"]["problems"]
+            .to_string()
+            .contains("user__missing"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn a_tool_kind_the_deployment_disallows_is_refused_on_save_and_skipped_on_load() {
+    let h = catalog_harness(Some(vec!["prompt", "reshape"]));
+    let (status, body) = h
+        .save("acme", "tool", "shout", &shout_tool("shout", "hi"))
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "tool_kind_not_allowed"),
+        "{body}"
+    );
+    let catalog = h.state.runtime.catalog().unwrap();
+    catalog
+        .save(
+            "acme",
+            dive_core::catalog::Kind::Tool,
+            "shout",
+            &shout_tool("shout", "hi"),
+            "ada",
+        )
+        .await
+        .unwrap();
+    let view = h.state.runtime.for_tenant("acme", "ada").await.unwrap();
+    let tenant = view.tenant().unwrap();
+    assert!(tenant.tools.is_empty());
+    assert!(tenant.skipped[0].contains("exec"), "{:?}", tenant.skipped);
+}
+
+#[tokio::test]
+async fn rolling_back_takes_effect_on_the_next_run_and_removing_keeps_the_versions() {
+    let h = catalog_harness(None);
+    h.save("acme", "tool", "one", &shout_tool("one", "one"))
+        .await;
+    h.save("acme", "tool", "two", &shout_tool("two", "two"))
+        .await;
+    h.save("acme", "plan", "loud", &loud_plan("one")).await;
+    let (status, second) = h.save("acme", "plan", "loud", &loud_plan("two")).await;
+    assert_eq!(second["version"], 2, "{status} {second}");
+    assert_eq!(h.run_result("loud", "acme").await["said"], "two");
+
+    let writer = h.writer("acme");
+    let (status, live) = h
+        .put("/v1/catalog/plan/loud/live", &writer, json!({"version": 1}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{live}");
+    assert_eq!(h.run_result("loud", "acme").await["said"], "one");
+    let (status, _) = h
+        .put("/v1/catalog/plan/loud/live", &writer, json!({"version": 9}))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = h.delete("/v1/catalog/plan/loud", &writer).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = h.get("/v1/catalog/plan/loud", &writer).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, versions) = h.get("/v1/catalog/plan/loud/versions", &writer).await;
+    assert_eq!(
+        versions["versions"].as_array().unwrap().len(),
+        2,
+        "{versions}"
+    );
+    let (status, old) = h.get("/v1/catalog/plan/loud?version=1", &writer).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(old["source"].as_str().unwrap().contains("user__one"));
+    let (status, refused) = h.start("loud", "acme", json!({})).await;
+    assert_eq!(
+        (status, code(&refused)),
+        (StatusCode::NOT_FOUND, "not_found")
+    );
+}
+
+#[tokio::test]
+async fn catalog_writes_need_the_catalog_write_scope() {
+    let h = catalog_harness(None);
+    let reader = h.token_with(None, "acme", "catalog:read", json!({}));
+    let (status, body) = h
+        .put(
+            "/v1/catalog/tool/shout",
+            &reader,
+            json!({"source": shout_tool("shout", "hi")}),
+        )
+        .await;
+    assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "forbidden"));
+    let (status, _) = h.get("/v1/catalog", &h.reader("acme")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn without_a_catalog_the_endpoints_are_not_found_and_drafting_stays_disabled() {
+    let h = harness(4, 4);
+    let (status, body) = h.get("/v1/catalog", &h.writer("acme")).await;
+    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "not_found"));
+    let view = h.state.runtime.for_tenant("acme", "ada").await.unwrap();
+    assert!(view.tenant().is_none());
+    assert!(view.drafted().drafting_disabled);
+}
+
+#[tokio::test]
+async fn a_runs_saves_go_to_its_tenant_and_its_catalog_is_fixed_when_it_starts() {
+    let h = catalog_harness(None);
+    h.save("acme", "tool", "one", &shout_tool("one", "one"))
+        .await;
+    let view = h
+        .state
+        .runtime
+        .for_tenant("acme", "ada@example.com")
+        .await
+        .unwrap();
+    let pipeline = view
+        .pipeline(&h.state.store, Arc::new(dive_core::NullSink))
+        .await
+        .unwrap();
+
+    let saved = pipeline
+        .save_tool_file(&shout_tool("fresh", "new"), false, false, true)
+        .await;
+    assert_eq!(saved["saved"], "user__fresh", "{saved}");
+    assert_eq!(saved["version"], 1);
+    let names: Vec<String> = pipeline
+        .registry
+        .tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|def| def.name)
+        .collect();
+    assert!(names.contains(&"user__fresh".to_string()), "{names:?}");
+
+    let taken = pipeline
+        .save_tool_file(&shout_tool("stamp", "no"), true, false, false)
+        .await;
+    assert_eq!(taken["error"], "name_taken", "{taken}");
+
+    let plan = pipeline.save_plan_source(&loud_plan("fresh")).await;
+    assert_eq!(plan["saved"], "plan__loud", "{plan}");
+    assert!(!pipeline.plans.iter().any(|doc| doc.identifier == "loud"));
+    h.save("acme", "tool", "one", &shout_tool("one", "changed"))
+        .await;
+    assert_eq!(view.tenant().unwrap().revision, 1);
+
+    let next = h
+        .state
+        .runtime
+        .for_tenant("acme", "ada@example.com")
+        .await
+        .unwrap();
+    let tenant = next.tenant().unwrap();
+    assert_eq!(tenant.revision, 4);
+    assert!(tenant.has_plan("loud"));
+    assert_eq!(h.run_result("loud", "acme").await["said"], "new");
+
+    let other = h.state.runtime.for_tenant("globex", "bob").await.unwrap();
+    assert!(other.tenant().unwrap().tools.is_empty());
+    assert!(h.state.runtime.drafted().tools().is_empty());
 }

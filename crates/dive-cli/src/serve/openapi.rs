@@ -44,6 +44,12 @@ impl Modify for RunToken {
         super::runs::show,
         super::stream::entries,
         super::runs::cancel,
+        super::catalog::list,
+        super::catalog::show,
+        super::catalog::versions,
+        super::catalog::save,
+        super::catalog::set_live,
+        super::catalog::remove,
     ),
     components(schemas(
         PlanBody,
@@ -53,12 +59,20 @@ impl Modify for RunToken {
         RunBody,
         ErrorBody,
         ErrorDetail,
-        super::stream::EntryDoc
+        super::stream::EntryDoc,
+        super::catalog::DefinitionBody,
+        super::catalog::CatalogList,
+        super::catalog::VersionList,
+        super::catalog::SaveBody,
+        super::catalog::SavedBody,
+        super::catalog::LiveBody,
+        super::catalog::RevisionBody
     )),
     modifiers(&RunToken),
     tags(
         (name = "plans", description = "The plans this deployment serves"),
         (name = "runs", description = "Start, read, watch and cancel plan runs"),
+        (name = "catalog", description = "The token's tenant's own plans, agents and tools"),
     )
 )]
 pub struct ApiDoc;
@@ -178,6 +192,7 @@ mod tests {
                 json!({"type": "object", "required": ["issue"], "properties": {"issue": {"type": "string"}}}),
             ),
             result_schema: Some(json!({"type": "object"})),
+            catalog_version: None,
         }];
         let doc = with_plans(generic(), &plans);
         let start = &doc["paths"]["/v1/plans/triage/runs"]["post"];

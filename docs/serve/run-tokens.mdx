@@ -40,6 +40,8 @@ Every request to `dive serve` except `/healthz`, `/readyz`, `/openapi.json` and 
 | `POST /v1/plans/{plan}/runs` | A `plan` claim equal to `{plan}`, and an unused `jti` |
 | `GET /v1/runs/{run}`, `GET /v1/runs/{run}/entries` | `runs:read` |
 | `POST /v1/runs/{run}/cancel` | `runs:cancel` |
+| `GET /v1/catalog…` | `catalog:read` |
+| `PUT /v1/catalog…`, `DELETE /v1/catalog…` | `catalog:write` |
 
 Sign a fresh start token for each run. Reads and cancels use a token with scopes and no `plan` claim.
 

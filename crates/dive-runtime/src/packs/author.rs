@@ -310,6 +310,7 @@ fn agent_label(doc: &AgentDoc) -> String {
     match &doc.source {
         AgentSource::Pack { path, .. } | AgentSource::File(path) => path.display().to_string(),
         AgentSource::Builtin => format!("agent '{}'", doc.name),
+        AgentSource::Catalog { .. } => format!("agent '{}' from the tenant catalog", doc.name),
     }
 }
 

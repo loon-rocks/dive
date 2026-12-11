@@ -66,7 +66,7 @@ Each line of `entries.jsonl` is one entry, written as soon as it finishes. Every
 
 | Kind | Fields |
 | --- | --- |
-| `run_started` | The first entry of every run: its `input` (the user's message, or a plan's input), `identity` (`user`, `tenant`, `deployment`, `environment`), `trace_id` when there is one, `plan` with the plan file for a plan run, and `synthetic: true` on the runs Dive made when it converted an older data directory. |
+| `run_started` | The first entry of every run: its `input` (the user's message, or a plan's input), `identity` (`user`, `tenant`, `deployment`, `environment`), `trace_id` when there is one, `plan` with the plan file for a plan run, `catalog` with the tenant catalog `revision` a `dive serve` run read and any definitions it `skipped`, and `synthetic: true` on the runs Dive made when it converted an older data directory. |
 | `run_ended` | The last entry of every run: `status` (`completed`, `failed`, `cancelled` or `interrupted`), `outcome` (the reply or the plan's output), `error`, and `run_usage`, the run's token and cost totals. |
 | `message` | A message: the user's, a model reply or a tool result, in `message`. |
 | `handoff` | One agent handing the conversation to another: `from`, `to`, `message` and `via`. |

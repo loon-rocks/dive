@@ -37,6 +37,7 @@ async fn session_with(store: &FileStore, texts: &[&str]) -> String {
                 trace_id: None,
                 plan: None,
                 synthetic: false,
+                catalog: None,
             },
         })
         .await

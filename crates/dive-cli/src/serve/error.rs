@@ -30,6 +30,10 @@ pub enum ServeError {
     AtCapacity(String),
     #[error("this server is shutting down")]
     ShuttingDown,
+    #[error("{0}")]
+    NameTaken(String),
+    #[error("{0}")]
+    KindNotAllowed(String),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -59,8 +63,9 @@ impl ServeError {
         match self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::InvalidToken(_) => StatusCode::UNAUTHORIZED,
-            Self::Forbidden(_) => StatusCode::FORBIDDEN,
+            Self::Forbidden(_) | Self::KindNotAllowed(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::NameTaken(_) => StatusCode::CONFLICT,
             Self::Duplicate { .. } | Self::JtiTaken => StatusCode::CONFLICT,
             Self::InvalidInput { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Self::PlanUnavailable(_) | Self::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
@@ -80,6 +85,8 @@ impl ServeError {
             Self::PlanUnavailable(_) => "plan_unavailable",
             Self::AtCapacity(_) => "at_capacity",
             Self::ShuttingDown => "shutting_down",
+            Self::NameTaken(_) => dive_core::catalog::NAME_TAKEN,
+            Self::KindNotAllowed(_) => dive_core::catalog::KIND_NOT_ALLOWED,
             Self::Internal(_) => "internal",
         }
     }

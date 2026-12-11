@@ -276,6 +276,7 @@ async fn a_runs_token_appears_in_none_of_its_entries_events_or_log_lines() {
             trace_id: None,
             plan: None,
             synthetic: false,
+            catalog: None,
         },
     };
     let writer = crate::writer::RunWriter::start(store.clone(), start, None)

@@ -13,7 +13,7 @@ use tokio::sync::OnceCell;
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
-pub const POSTGRES_SCHEMA: i64 = 1;
+pub const POSTGRES_SCHEMA: i64 = 2;
 
 type Tx = Transaction<'static, Postgres>;
 
@@ -128,12 +128,12 @@ impl PgStore {
             .map_err(StoreError)
     }
 
-    async fn begin(&self) -> Result<Tx, StoreError> {
+    pub(crate) async fn begin(&self) -> Result<Tx, StoreError> {
         self.ready().await?;
         self.pool.begin().await.map_err(db)
     }
 
-    async fn now(&self, tx: &mut Tx) -> Result<i64, StoreError> {
+    pub(crate) async fn now(&self, tx: &mut Tx) -> Result<i64, StoreError> {
         if let Some(clock) = &self.clock {
             return Ok(clock());
         }
