@@ -6,7 +6,7 @@ pub use crate::trace::Span;
 use async_trait::async_trait;
 use dive_llm::types::{ChatMessage, Usage};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 pub const USER_AUTHOR: &str = "user";
 
@@ -449,6 +449,33 @@ pub struct RunMeta {
     pub lost: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<SealedToken>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asking: Option<Question>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    pub path: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Answer {
+    pub path: String,
+    pub by: String,
+    pub value: Value,
+    pub token: Option<SealedToken>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerOutcome {
+    Queued,
+    NotAsking,
+    OtherQuestion(String),
 }
 
 #[derive(Debug, Clone)]
@@ -554,6 +581,7 @@ impl StartRun {
             resumable: self.resumable,
             lost: 0,
             token: self.token.clone().filter(|_| self.resumable),
+            asking: None,
         }
     }
 
@@ -764,6 +792,32 @@ pub fn resumed_entry(run: &str, seq: u64, now: i64, generation: u64) -> Entry {
     NewEntry::new(RUN_AUTHOR, EntryBody::RunResumed { generation }).into_entry(seq, run, now)
 }
 
+pub fn ask_entry(run: &str, seq: u64, now: i64, question: &Question) -> Entry {
+    let mut entry = NewEntry::new(
+        RUN_AUTHOR,
+        EntryBody::Ask {
+            question: json!({
+                "prompt": question.prompt,
+                "schema": question.schema,
+                "default": question.default,
+            }),
+        },
+    );
+    entry.path = question.path.clone();
+    entry.into_entry(seq, run, now)
+}
+
+pub fn answer_entry(run: &str, seq: u64, now: i64, answer: &Answer) -> Entry {
+    let mut entry = NewEntry::new(
+        &answer.by,
+        EntryBody::Answer {
+            answer: answer.value.clone(),
+        },
+    );
+    entry.path = answer.path.clone();
+    entry.into_entry(seq, run, now)
+}
+
 pub fn cancel_entry(run: &str, seq: u64, now: i64, by: &str) -> Entry {
     NewEntry::new(
         RUN_AUTHOR,
@@ -892,6 +946,8 @@ pub trait Store: Send + Sync {
     async fn request_cancel(&self, run: &str, by: &str) -> Result<CancelOutcome, StoreError>;
     async fn reap_expired(&self, limit: usize) -> Result<Vec<Reaped>, StoreError>;
     async fn requeue(&self, lease: &Lease, reason: &str) -> Result<(), FenceError>;
+    async fn suspend(&self, lease: &Lease, question: &Question) -> Result<(), FenceError>;
+    async fn answer(&self, run: &str, answer: &Answer) -> Result<AnswerOutcome, StoreError>;
     async fn claim_queued(
         &self,
         holder: &str,

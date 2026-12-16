@@ -609,6 +609,20 @@ impl crate::store::Store for ShapeOnlyStore {
     ) -> Result<(), crate::store::FenceError> {
         unimplemented!()
     }
+    async fn suspend(
+        &self,
+        _: &crate::store::Lease,
+        _: &crate::store::Question,
+    ) -> Result<(), crate::store::FenceError> {
+        unimplemented!()
+    }
+    async fn answer(
+        &self,
+        _: &str,
+        _: &crate::store::Answer,
+    ) -> Result<crate::store::AnswerOutcome, crate::store::StoreError> {
+        unimplemented!()
+    }
     async fn claim_queued(
         &self,
         _: &str,

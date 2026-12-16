@@ -236,6 +236,10 @@ pub(super) fn answer_schema_problem(schema: &Value) -> Option<String> {
 }
 
 /// Schema-check a value, returning the joined errors when it fails.
+pub fn answer_problem(answer: &Value, schema: &Value) -> Option<String> {
+    schema_mismatch(answer, schema)
+}
+
 fn schema_mismatch(value: &Value, schema: &Value) -> Option<String> {
     let validator = jsonschema::validator_for(schema).ok()?;
     let errors: Vec<String> = validator

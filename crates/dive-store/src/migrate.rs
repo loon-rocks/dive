@@ -409,6 +409,7 @@ fn synthetic_runs(
             resumable: false,
             lost: 0,
             token: None,
+            asking: None,
         });
     }
     (log.entries, runs)

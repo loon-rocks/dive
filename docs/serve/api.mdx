@@ -57,9 +57,10 @@ Location: /v1/runs/7f3c…
 }
 ```
 
-- **`status`**: `running`, `queued` (waiting for a process to resume it after a shutdown or crash), `completed`, `failed`, `cancelled` or `interrupted`.
+- **`status`**: `running`, `queued` (waiting for a process to resume it after a shutdown, a crash or an answer), `suspended` (waiting for an answer to `question`), `completed`, `failed`, `cancelled` or `interrupted`.
 - **`outcome`**: set only on a completed run. `ok`, or `exit_gate` when an [exit gate](/plans/guides/exit-gates) with `status: error` ended the plan; `error` then carries the gate's message.
 - **`result`**: the plan's output, the same value `dive plan run` prints.
+- **`question`**: present only on a `suspended` run. The `ask` step's `path`, its rendered `prompt`, the `schema` an answer must match, and its `default` when it has one.
 - **`usage`**: the run's model calls, tokens and cost, in total and by model and step, as the `run_ended` entry records them. `cost_usd` appears only when [`[pricing]`](/reference/configuration#param-pricing) prices the models used.
 
 ## Watch entries
@@ -83,18 +84,33 @@ event: entry
 data: {"seq":8,"run_id":"7f3c…","at":1762880620004,"author":"run","kind":"run_ended","status":"completed","outcome":{"priority":"p1","team":"platform"}}
 ```
 
-- **Entries.** Each goes out as an `entry` event whose `id` is its `seq`. The data is the entry as the [data directory](/reference/data-directory#session-entries) stores it. A plan run writes `run_started`, a `step_started` and `step_finished` pair per step (at path `step:<id>`, or `plan:<name>/step:<id>` inside a called plan), a `checkpoint` after each top-level step, `run_requeued` and `run_resumed` when it moves to another process, `cancel_requested` when someone cancels it, and `run_ended`.
+- **Entries.** Each goes out as an `entry` event whose `id` is its `seq`. The data is the entry as the [data directory](/reference/data-directory#session-entries) stores it. A plan run writes `run_started`, a `step_started` and `step_finished` pair per step (at path `step:<id>`, or `plan:<name>/step:<id>` inside a called plan), a `checkpoint` after each top-level step, `run_requeued` and `run_resumed` when it moves to another process, `ask` when an `ask` step suspends it and `answer` when its user answers, `cancel_requested` when someone cancels it, and `run_ended`.
 - **Text.** Model text streams as `delta` events with no `id`, from the process running the run. They aren't stored, so a reconnect doesn't replay them.
 - **Where a stream starts.** Without `Last-Event-ID` it starts at the run's first entry. With it, it sends every entry after that seq from the log, then follows live, so a client that reconnects with the last id it saw misses nothing.
 - **Heartbeats.** A `: heartbeat` comment goes out after `[serve].heartbeat_secs` without other traffic, 15 by default.
 - **End.** The stream closes after `run_ended`. Watching a finished run replays its entries and closes.
 - **Without SSE.** `Accept: application/json` returns the entries after `?after=<seq>` as a JSON array, without following.
 
+## Answer a question
+
+```text
+POST /v1/runs/7f3c…/answers
+Authorization: Bearer <a fresh run token>
+
+{ "path": "step:approve", "answer": { "ok": true } }
+```
+
+Returns 202 with the run, now `queued`; a process picks it up within 2 seconds.
+
+- **Who answers.** Only the user who started the run. The token's `sub` must be the run's starter, its `tenant` the run's tenant, and its `jti` the run's id. Sign it like a start token; the run's `http` tools send it as the bearer token from then on, so it should outlive the rest of the run.
+- **Which question.** `path` is the suspended run's `question.path`. The answer must match `question.schema`.
+- **Inside `map`.** Each item's `ask` has its own path and is asked in turn; an answered one keeps its answer when the step runs again.
+
 ## Cancel
 
 `POST /v1/runs/{run}/cancel` returns 202 with the run.
 
-- **A queued run** ends `cancelled` at once.
+- **A queued or suspended run** ends `cancelled` at once.
 - **A running run** gets `cancel_requested` set. The process running it stops after the tool call in progress, writes a `cancel_requested` entry naming the token's `sub`, and ends the run `cancelled`. On the process running the run this happens at once; a run another process holds sees it at its next lease renewal, within 10 seconds.
 - **A finished run** is left as it is.
 
@@ -114,6 +130,7 @@ Every error has one shape:
 | 403 | `tool_kind_not_allowed` | A catalog save of a tool kind `[catalog].tool_kinds` leaves out |
 | 404 | `not_found` | An unknown plan, or a run that doesn't exist or belongs to another tenant |
 | 409 | `idempotency_violation` | The start's `jti` already started a run; `run_id` and `session_id` name it |
+| 409 | `not_asking` | An answer to a run that isn't suspended, or to a question other than the one it waits on |
 | 409 | `name_taken` | A catalog save under a name the deployment already uses |
 | 422 | `invalid_input` | The input doesn't match the plan's input schema, or a catalog file has problems; `problems` lists why |
 | 429 | `at_capacity` | The process or the tenant is at its run limit; `Retry-After` says when to retry |

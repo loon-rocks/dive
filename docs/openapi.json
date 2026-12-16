@@ -1,6 +1,24 @@
 {
   "components": {
     "schemas": {
+      "AnswerBody": {
+        "properties": {
+          "answer": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "path": {
+            "example": "step:approve",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "CatalogList": {
         "properties": {
           "definitions": {
@@ -227,6 +245,32 @@
         ],
         "type": "object"
       },
+      "QuestionBody": {
+        "properties": {
+          "default": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "path": {
+            "example": "step:approve",
+            "type": "string"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "schema": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "path",
+          "prompt",
+          "schema"
+        ],
+        "type": "object"
+      },
       "RevisionBody": {
         "properties": {
           "revision": {
@@ -285,6 +329,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "question": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/QuestionBody"
+              }
             ]
           },
           "result": {
@@ -1250,6 +1304,112 @@
             "run_token": [
               "runs:read"
             ]
+          }
+        ],
+        "tags": [
+          "runs"
+        ]
+      }
+    },
+    "/v1/runs/{run}/answers": {
+      "post": {
+        "operationId": "answer",
+        "parameters": [
+          {
+            "description": "The run's id",
+            "in": "path",
+            "name": "run",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnswerBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunBody"
+                }
+              }
+            },
+            "description": "The answer was recorded and the run is queued to continue"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "bad_request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "invalid_token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "not_found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "not_asking"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "invalid_input"
+          }
+        },
+        "security": [
+          {
+            "run_token": []
           }
         ],
         "tags": [

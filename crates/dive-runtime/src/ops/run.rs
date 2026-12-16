@@ -3,23 +3,27 @@ use crate::runtime::{PipelineHooks, Runtime};
 use crate::writer::RunWriter;
 use dive_core::packs::Origin;
 use dive_core::pipeline::doc::{apply_schema_defaults, validate_input, PlanDoc};
-use dive_core::pipeline::{catalog, ExitStatus, PipelineError, PipelineOutcome, Restored};
+use dive_core::pipeline::{
+    catalog, AskOutcome, AskRequest, ExitStatus, Interlocutor, PipelineError, PipelineOutcome,
+    Restored,
+};
 use dive_core::run::{Identity, Run, RunId, RunToken};
 use dive_core::store::{
-    Claimed, Entry, EntryBody, EntryHook, NewEntry, NewSession, RunEnded, RunMeta, RunStarted,
-    RunStatus, SealedToken, SessionKind, StartError, StartRun, StoreError, RUN_AUTHOR,
+    Claimed, Entry, EntryBody, EntryHook, NewEntry, NewSession, Question, RunEnded, RunMeta,
+    RunStarted, RunStatus, SealedToken, SessionKind, StartError, StartRun, StoreError, RUN_AUTHOR,
 };
 use dive_core::usage::UsageReport;
 use dive_core::{EventSink, Store, TeeSink};
 use futures::Stream;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 pub const FOLLOW_POLL: Duration = Duration::from_millis(250);
 
@@ -267,6 +271,7 @@ pub async fn start_plan(
             doc,
             input,
             restored: Restored::default(),
+            answers: HashMap::new(),
             writer,
             control,
             resumable,
@@ -287,6 +292,7 @@ struct Execute {
     doc: PlanDoc,
     input: Value,
     restored: Restored,
+    answers: HashMap<String, Value>,
     writer: RunWriter,
     control: RunControl,
     resumable: bool,
@@ -303,17 +309,19 @@ async fn execute(
         doc,
         input,
         restored,
+        answers,
         writer,
         control,
         resumable,
     } = work;
+    let asker = resumable.then(|| Arc::new(Asker::new(answers)));
     let pipeline = match runtime
         .pipeline_with(
             store,
             events,
             PipelineHooks {
                 gate: None,
-                interlocutor: None,
+                interlocutor: asker.clone().map(|asker| asker as Arc<dyn Interlocutor>),
                 cancel: Some(control.cancel.clone()),
             },
         )
@@ -338,9 +346,14 @@ async fn execute(
             doc.pack.as_ref(),
             restored,
         ));
+        let asked = asker
+            .as_ref()
+            .map(|asker| asker.stop.clone())
+            .unwrap_or_default();
         let result = tokio::select! {
             result = control.cancel.run(work) => result.ok(),
             _ = control.forced.cancelled() => None,
+            _ = asked.cancelled() => None,
         };
         let mut cancelled = writer.cancel_requested();
         if !cancelled {
@@ -348,6 +361,16 @@ async fn execute(
                 writer.push(NewEntry::new(RUN_AUTHOR, EntryBody::CancelRequested { by }));
                 cancelled = true;
             }
+        }
+        let question = asker.as_ref().and_then(|asker| asker.pending());
+        if let Some(question) = question.filter(|_| !cancelled) {
+            return match writer.suspend(question).await {
+                Ok(()) => RunStatus::Suspended,
+                Err(error) => {
+                    tracing::warn!(error = %error, run = %run.id, "couldn't suspend the plan run at its ask");
+                    RunStatus::Interrupted
+                }
+            };
         }
         let stopped = matches!(result, None | Some(Err(PipelineError::Aborted { .. })));
         if resumable && stopped && !cancelled && control.interrupted() {
@@ -383,11 +406,57 @@ pub enum ResumeFailure {
 pub struct Saved {
     pub started: RunStarted,
     pub restored: Restored,
+    pub answers: HashMap<String, Value>,
+}
+
+struct Asker {
+    answers: HashMap<String, Value>,
+    pending: std::sync::Mutex<Option<Question>>,
+    stop: CancellationToken,
+}
+
+impl Asker {
+    fn new(answers: HashMap<String, Value>) -> Self {
+        Self {
+            answers,
+            pending: std::sync::Mutex::new(None),
+            stop: CancellationToken::new(),
+        }
+    }
+
+    fn pending(&self) -> Option<Question> {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+#[async_trait::async_trait]
+impl Interlocutor for Asker {
+    async fn ask(&self, request: AskRequest) -> AskOutcome {
+        let path = dive_core::run::step_path(&request.call_stack, &request.path.to_string());
+        if let Some(answer) = self.answers.get(&path) {
+            return AskOutcome::Answered(answer.clone());
+        }
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert(Question {
+                path,
+                prompt: request.prompt,
+                schema: request.schema,
+                default: request.default,
+            });
+        self.stop.cancel();
+        std::future::pending().await
+    }
 }
 
 pub fn saved(run: &RunMeta, entries: &[Entry]) -> Option<Saved> {
     let mut started = None;
     let mut restored = Restored::default();
+    let mut answers = HashMap::new();
     for entry in entries.iter().filter(|entry| entry.run_id == run.id) {
         match &entry.body {
             EntryBody::RunStarted(first) => started = Some(first.clone()),
@@ -399,10 +468,17 @@ pub fn saved(run: &RunMeta, entries: &[Entry]) -> Option<Saved> {
                 restored.results.insert(step.clone(), result.clone());
                 restored.branch_steps = *branch_steps;
             }
+            EntryBody::Answer { answer } => {
+                answers.insert(entry.path.clone(), answer.clone());
+            }
             _ => {}
         }
     }
-    started.map(|started| Saved { started, restored })
+    started.map(|started| Saved {
+        started,
+        restored,
+        answers,
+    })
 }
 
 pub async fn resume_plan(
@@ -447,7 +523,12 @@ async fn prepare(
         Ok(entries) => entries,
         Err(error) => return Err((Some(writer), error.into())),
     };
-    let Some(Saved { started, restored }) = saved(meta, &entries) else {
+    let Some(Saved {
+        started,
+        restored,
+        answers,
+    }) = saved(meta, &entries)
+    else {
         return Err((Some(writer), ResumeFailure::NoStart(meta.id.clone())));
     };
     let snapshot = started.plan.clone().unwrap_or(Value::Null);
@@ -487,6 +568,7 @@ async fn prepare(
             doc,
             input: started.input,
             restored,
+            answers,
             writer,
             control,
             resumable: true,
@@ -696,6 +778,7 @@ pub struct RunView {
     pub usage: Option<Value>,
     pub started_at: String,
     pub ended_at: Option<String>,
+    pub question: Option<Question>,
 }
 
 fn timestamp(ms: i64) -> String {
@@ -745,6 +828,7 @@ pub async fn view(store: &dyn Store, run: &RunMeta) -> Result<RunView, StoreErro
         usage,
         started_at: timestamp(run.started_at),
         ended_at: run.ended_at.map(timestamp),
+        question: run.asking.clone(),
     })
 }
 
