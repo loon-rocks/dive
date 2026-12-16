@@ -602,6 +602,21 @@ impl crate::store::Store for ShapeOnlyStore {
     ) -> Result<Vec<crate::store::Reaped>, crate::store::StoreError> {
         unimplemented!()
     }
+    async fn requeue(
+        &self,
+        _: &crate::store::Lease,
+        _: &str,
+    ) -> Result<(), crate::store::FenceError> {
+        unimplemented!()
+    }
+    async fn claim_queued(
+        &self,
+        _: &str,
+        _: usize,
+        _: &[String],
+    ) -> Result<Vec<crate::store::Claimed>, crate::store::StoreError> {
+        unimplemented!()
+    }
     async fn get_run(
         &self,
         _: &str,

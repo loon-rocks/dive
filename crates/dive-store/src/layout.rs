@@ -1,7 +1,7 @@
 use crate::session::{self as ops, Cancel};
 use dive_core::store::{
-    check_batch, Attachment, CancelOutcome, Entry, FenceError, Lease, NewSession, Reaped, Renewal,
-    RunEnded, RunMeta, SessionMeta, Span, StartError, StartRun, StoreError,
+    check_batch, Attachment, CancelOutcome, Claimed, Entry, FenceError, Lease, NewSession, Reaped,
+    Renewal, RunEnded, RunMeta, SessionMeta, Span, StartError, StartRun, StoreError,
 };
 use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
@@ -458,6 +458,72 @@ impl Layout {
         }
         self.write_run(&run)?;
         Ok(outcome)
+    }
+
+    pub fn requeue(&self, lease: &Lease, reason: &str, now: i64) -> Result<(), FenceError> {
+        let (_guard, dir, mut meta, mut run) = self.fenced(lease)?;
+        let (_, last) = Self::messages(&dir, &run.id)?;
+        let entry = ops::requeue(&mut meta, &mut run, last, reason, false, now);
+        append_to(
+            &dir.join(ENTRIES_FILE),
+            &json_lines(std::slice::from_ref(&entry), "entry")?,
+        )?;
+        self.write_run(&run)?;
+        write_session(&dir, &meta)?;
+        Ok(())
+    }
+
+    pub fn claim_queued(
+        &self,
+        holder: &str,
+        limit: usize,
+        skip_tenants: &[String],
+        now: i64,
+    ) -> Result<Vec<Claimed>, StoreError> {
+        let mut candidates: Vec<SessionMeta> = self
+            .scan()?
+            .into_iter()
+            .filter(|session| {
+                session.active_run.is_some()
+                    && session.lease_holder.is_none()
+                    && !skip_tenants.contains(&session.tenant)
+            })
+            .collect();
+        candidates.sort_by(|a, b| (a.updated_at, &a.id).cmp(&(b.updated_at, &b.id)));
+        let mut claimed = Vec::new();
+        for candidate in candidates {
+            if claimed.len() >= limit {
+                break;
+            }
+            let dir = self.session_dir(&candidate.id);
+            let Some(_guard) = try_lock(&dir)? else {
+                continue;
+            };
+            let Some(mut meta) = read_session(&dir)? else {
+                continue;
+            };
+            let Some(mut run) = meta
+                .active_run
+                .as_deref()
+                .map(|id| self.read_run(id))
+                .transpose()?
+                .flatten()
+            else {
+                continue;
+            };
+            let (_, last) = Self::messages(&dir, &run.id)?;
+            let Some((entry, lease)) = ops::resume(&mut meta, &mut run, last, holder, now) else {
+                continue;
+            };
+            append_to(
+                &dir.join(ENTRIES_FILE),
+                &json_lines(std::slice::from_ref(&entry), "entry")?,
+            )?;
+            self.write_run(&run)?;
+            write_session(&dir, &meta)?;
+            claimed.push(Claimed { lease, run });
+        }
+        Ok(claimed)
     }
 
     pub fn reap_expired(&self, limit: usize, now: i64) -> Result<Vec<Reaped>, StoreError> {

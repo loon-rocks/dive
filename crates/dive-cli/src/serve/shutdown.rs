@@ -43,6 +43,7 @@ pub async fn serve_until(
         Arc::clone(&state),
         dive_core::store::LEASE_RENEW_EVERY,
     ));
+    let resumer = tokio::spawn(resume_every(Arc::clone(&state), super::RESUME_EVERY));
     let app = super::router(Arc::clone(&state));
     let server = axum::serve(listener, app)
         .with_graceful_shutdown(stopping.clone().cancelled_owned())
@@ -51,6 +52,7 @@ pub async fn serve_until(
     tokio::select! {
         result = &mut serving => {
             reaper.abort();
+            resumer.abort();
             if let Ok(Err(error)) = result {
                 tracing::error!(error = %error, "the server stopped");
             }
@@ -62,6 +64,7 @@ pub async fn serve_until(
         "dive serve stopping; runs still running: {}",
         state.limits.running()
     );
+    resumer.abort();
     state.drain();
     stopping.cancel();
     let window = FORCE_WINDOW.min(grace / 2);
@@ -74,7 +77,7 @@ pub async fn serve_until(
     if drained.is_err() {
         tracing::warn!(
             grace_secs = grace.as_secs(),
-            "runs were still going near the end of the grace period; ending them as interrupted"
+            "runs were still going near the end of the grace period; putting them back in the queue"
         );
         state.force();
         if tokio::time::timeout(window, state.wait_for_runs())
@@ -82,7 +85,7 @@ pub async fn serve_until(
             .is_err()
         {
             tracing::warn!(
-                "some runs didn't end; the next dive serve will end them as interrupted"
+                "some runs didn't stop; the next dive serve puts them back in the queue when their leases run out"
             );
         }
         serving.abort();
@@ -91,6 +94,15 @@ pub async fn serve_until(
 }
 
 const FORCE_WINDOW: Duration = Duration::from_secs(2);
+
+async fn resume_every(state: Arc<AppState>, every: Duration) {
+    let mut ticks = tokio::time::interval(every);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        state.resume_queued().await;
+    }
+}
 
 async fn reap_every(state: Arc<AppState>, every: Duration) {
     let mut ticks = tokio::time::interval(every);

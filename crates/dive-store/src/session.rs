@@ -1,7 +1,8 @@
 use dive_core::store::{
-    cancel_entry, ended_entry, lease_expiry, messages_in, reaped_ending, CancelOutcome, Entry,
-    FenceError, Lease, Reaped, Renewal, RunEnded, RunMeta, RunStatus, SessionMeta, StartError,
-    StartRun,
+    cancel_entry, ended_entry, lease_expiry, lost_too_often, messages_in, reaped_ending,
+    requeued_entry, resumed_entry, CancelOutcome, Entry, FenceError, Lease, Reaped, Renewal,
+    RunEnded, RunMeta, RunStatus, SessionKind, SessionMeta, StartError, StartRun, LOST_REASON,
+    MAX_LOST,
 };
 use std::sync::Arc;
 
@@ -82,6 +83,7 @@ pub fn finish(
     run.status = ended.status;
     run.last_seq = Some(seq);
     run.ended_at = Some(now);
+    run.token = None;
     session.lease_holder = None;
     session.lease_expires_at = None;
     if keeps_claim {
@@ -119,7 +121,12 @@ pub fn cancel(
     now: i64,
 ) -> Cancel {
     let claimed = session.active_run.as_deref() == Some(run.id.as_str());
-    if !claimed || !matches!(run.status, RunStatus::Running | RunStatus::Interrupted) {
+    if !claimed
+        || !matches!(
+            run.status,
+            RunStatus::Running | RunStatus::Interrupted | RunStatus::Queued
+        )
+    {
         return Cancel::NotRunning;
     }
     run.cancel_requested = true;
@@ -150,9 +157,21 @@ pub fn reap(
     if !session.lease_expired(now) || session.active_run.as_deref() != Some(run.id.as_str()) {
         return None;
     }
-    let ended = reaped_ending(run.kind);
-    let status = ended.status;
-    let entry = finish(session, run, last_seq, messages, ended, now);
+    let resumable = run.resumable && run.kind == SessionKind::Plan;
+    let (entry, status) = if resumable && run.lost < MAX_LOST {
+        (
+            requeue(session, run, last_seq, LOST_REASON, true, now),
+            RunStatus::Queued,
+        )
+    } else {
+        let ended = if resumable {
+            RunEnded::failed(&lost_too_often())
+        } else {
+            reaped_ending(run.kind)
+        };
+        let status = ended.status;
+        (finish(session, run, last_seq, messages, ended, now), status)
+    };
     Some((
         entry,
         Reaped {
@@ -161,6 +180,60 @@ pub fn reap(
             kind: run.kind,
             status,
         },
+    ))
+}
+
+pub fn requeue(
+    session: &mut SessionMeta,
+    run: &mut RunMeta,
+    last_seq: u64,
+    reason: &str,
+    lost: bool,
+    now: i64,
+) -> Entry {
+    run.status = RunStatus::Queued;
+    if lost {
+        run.lost += 1;
+    }
+    session.lease_holder = None;
+    session.lease_expires_at = None;
+    session.lease_generation += 1;
+    session.updated_at = session.updated_at.max(now);
+    requeued_entry(&run.id, last_seq + 1, now, reason, lost)
+}
+
+pub fn queued(session: &SessionMeta, run: &RunMeta) -> bool {
+    run.status == RunStatus::Queued
+        && session.active_run.as_deref() == Some(run.id.as_str())
+        && session.lease_holder.is_none()
+}
+
+pub fn resume(
+    session: &mut SessionMeta,
+    run: &mut RunMeta,
+    last_seq: u64,
+    holder: &str,
+    now: i64,
+) -> Option<(Entry, Lease)> {
+    if !queued(session, run) {
+        return None;
+    }
+    let seq = last_seq + 1;
+    run.status = RunStatus::Running;
+    session.lease_generation += 1;
+    session.lease_holder = Some(holder.to_string());
+    session.lease_expires_at = Some(lease_expiry(now));
+    session.updated_at = session.updated_at.max(now);
+    let lease = Lease {
+        session: session.id.clone(),
+        run: run.id.clone(),
+        generation: session.lease_generation,
+        holder: holder.to_string(),
+        next_seq: seq + 1,
+    };
+    Some((
+        resumed_entry(&run.id, seq, now, session.lease_generation),
+        lease,
     ))
 }
 

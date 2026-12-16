@@ -53,10 +53,15 @@ pub fn holder() -> &'static str {
     })
 }
 
+enum End {
+    Ended(RunEnded),
+    Requeued(String),
+}
+
 enum Op {
     Entry(Box<dive_core::store::Entry>),
     Agent(String),
-    Finish(RunEnded, oneshot::Sender<Result<(), FenceError>>),
+    Finish(End, oneshot::Sender<Result<(), FenceError>>),
 }
 
 struct Shared {
@@ -145,6 +150,26 @@ impl RunWriter {
         timing: LeaseTiming,
     ) -> Result<Self, StartError> {
         let lease = store.start_run(start).await?;
+        Ok(Self::holding(store, lease, cancel, batching, timing))
+    }
+
+    pub fn resume(store: Arc<dyn Store>, lease: Lease, cancel: Option<CancelHandle>) -> Self {
+        Self::holding(
+            store,
+            lease,
+            cancel,
+            Batching::IMMEDIATE,
+            LeaseTiming::STANDARD,
+        )
+    }
+
+    fn holding(
+        store: Arc<dyn Store>,
+        lease: Lease,
+        cancel: Option<CancelHandle>,
+        batching: Batching,
+        timing: LeaseTiming,
+    ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             run: lease.run.clone(),
@@ -163,11 +188,11 @@ impl RunWriter {
             batching,
         ));
         let renewer = tokio::spawn(renew(store, lease.clone(), Arc::clone(&shared), timing));
-        Ok(Self {
+        Self {
             shared,
             session: lease.session,
             renewer,
-        })
+        }
     }
 
     pub fn run_id(&self) -> &str {
@@ -202,6 +227,14 @@ impl RunWriter {
     }
 
     pub async fn finish(self, ended: RunEnded) -> Result<(), FenceError> {
+        self.close(End::Ended(ended)).await
+    }
+
+    pub async fn requeue(self, reason: &str) -> Result<(), FenceError> {
+        self.close(End::Requeued(reason.to_string())).await
+    }
+
+    async fn close(self, end: End) -> Result<(), FenceError> {
         self.renewer.abort();
         if self.stopped() {
             return Err(FenceError::LeaseLost);
@@ -210,7 +243,7 @@ impl RunWriter {
         let (reply, done) = oneshot::channel();
         self.shared
             .tx
-            .send(Op::Finish(ended, reply))
+            .send(Op::Finish(end, reply))
             .map_err(|_| FenceError::LeaseLost)?;
         done.await.unwrap_or(Err(FenceError::LeaseLost))
     }
@@ -277,11 +310,14 @@ async fn flush(
                     }
                 }
             }
-            Op::Finish(ended, reply) => {
+            Op::Finish(end, reply) => {
                 let result = if shared.stopped.load(Ordering::SeqCst) {
                     Err(FenceError::LeaseLost)
                 } else {
-                    store.end_run(&lease, ended).await
+                    match end {
+                        End::Ended(ended) => store.end_run(&lease, ended).await,
+                        End::Requeued(reason) => store.requeue(&lease, &reason).await,
+                    }
                 };
                 shared.stopped.store(true, Ordering::SeqCst);
                 let _ = reply.send(result);
@@ -351,6 +387,8 @@ mod tests {
             kind: SessionKind::Chat,
             holder: holder().to_string(),
             token_expires_at: None,
+            resumable: false,
+            token: None,
             started: RunStarted {
                 input: json!("hi"),
                 identity: identity(),
@@ -475,6 +513,17 @@ mod tests {
         }
         async fn reap_expired(&self, limit: usize) -> Result<Vec<Reaped>, StoreError> {
             self.inner.reap_expired(limit).await
+        }
+        async fn requeue(&self, lease: &Lease, reason: &str) -> Result<(), FenceError> {
+            self.inner.requeue(lease, reason).await
+        }
+        async fn claim_queued(
+            &self,
+            holder: &str,
+            limit: usize,
+            skip_tenants: &[String],
+        ) -> Result<Vec<Claimed>, StoreError> {
+            self.inner.claim_queued(holder, limit, skip_tenants).await
         }
         async fn get_run(&self, id: &str) -> Result<Option<RunMeta>, StoreError> {
             self.inner.get_run(id).await

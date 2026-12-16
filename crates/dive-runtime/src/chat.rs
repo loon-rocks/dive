@@ -597,6 +597,8 @@ impl ChatSession {
                     kind: SessionKind::Chat,
                     holder: crate::writer::holder().to_string(),
                     token_expires_at: None,
+                    resumable: false,
+                    token: None,
                     started: RunStarted {
                         input: message
                             .map(|message| Value::String(message.to_string()))
@@ -1129,6 +1131,8 @@ mod tests {
                 kind: dive_core::store::SessionKind::Chat,
                 holder: "another-process".to_string(),
                 token_expires_at: None,
+                resumable: false,
+                token: None,
                 started: dive_core::store::RunStarted {
                     input: json!("from elsewhere"),
                     identity: runtime.identity(),

@@ -84,6 +84,8 @@ impl Workbench {
                     kind: dive_core::store::SessionKind::Chat,
                     holder: crate::writer::holder().to_string(),
                     token_expires_at: None,
+                    resumable: false,
+                    token: None,
                     started: dive_core::store::RunStarted {
                         input: Value::String(message.clone()),
                         identity: ctx.origin.identity().clone(),

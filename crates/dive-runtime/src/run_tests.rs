@@ -270,6 +270,8 @@ async fn a_runs_token_appears_in_none_of_its_entries_events_or_log_lines() {
         kind: dive_core::store::SessionKind::Chat,
         holder: crate::writer::holder().to_string(),
         token_expires_at: None,
+        resumable: false,
+        token: None,
         started: dive_core::store::RunStarted {
             input: serde_json::json!("hello"),
             identity: run.identity.clone(),

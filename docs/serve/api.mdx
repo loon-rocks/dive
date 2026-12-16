@@ -57,7 +57,7 @@ Location: /v1/runs/7f3c…
 }
 ```
 
-- **`status`**: `running`, `completed`, `failed`, `cancelled` or `interrupted`.
+- **`status`**: `running`, `queued` (waiting for a process to resume it after a shutdown or crash), `completed`, `failed`, `cancelled` or `interrupted`.
 - **`outcome`**: set only on a completed run. `ok`, or `exit_gate` when an [exit gate](/plans/guides/exit-gates) with `status: error` ended the plan; `error` then carries the gate's message.
 - **`result`**: the plan's output, the same value `dive plan run` prints.
 - **`usage`**: the run's model calls, tokens and cost, in total and by model and step, as the `run_ended` entry records them. `cost_usd` appears only when [`[pricing]`](/reference/configuration#param-pricing) prices the models used.
@@ -83,7 +83,7 @@ event: entry
 data: {"seq":8,"run_id":"7f3c…","at":1762880620004,"author":"run","kind":"run_ended","status":"completed","outcome":{"priority":"p1","team":"platform"}}
 ```
 
-- **Entries.** Each goes out as an `entry` event whose `id` is its `seq`. The data is the entry as the [data directory](/reference/data-directory#session-entries) stores it. A plan run writes `run_started`, a `step_started` and `step_finished` pair per step (at path `step:<id>`, or `plan:<name>/step:<id>` inside a called plan), `cancel_requested` when someone cancels it, and `run_ended`.
+- **Entries.** Each goes out as an `entry` event whose `id` is its `seq`. The data is the entry as the [data directory](/reference/data-directory#session-entries) stores it. A plan run writes `run_started`, a `step_started` and `step_finished` pair per step (at path `step:<id>`, or `plan:<name>/step:<id>` inside a called plan), a `checkpoint` after each top-level step, `run_requeued` and `run_resumed` when it moves to another process, `cancel_requested` when someone cancels it, and `run_ended`.
 - **Text.** Model text streams as `delta` events with no `id`, from the process running the run. They aren't stored, so a reconnect doesn't replay them.
 - **Where a stream starts.** Without `Last-Event-ID` it starts at the run's first entry. With it, it sends every entry after that seq from the log, then follows live, so a client that reconnects with the last id it saw misses nothing.
 - **Heartbeats.** A `: heartbeat` comment goes out after `[serve].heartbeat_secs` without other traffic, 15 by default.
@@ -94,6 +94,7 @@ data: {"seq":8,"run_id":"7f3c…","at":1762880620004,"author":"run","kind":"run_
 
 `POST /v1/runs/{run}/cancel` returns 202 with the run.
 
+- **A queued run** ends `cancelled` at once.
 - **A running run** gets `cancel_requested` set. The process running it stops after the tool call in progress, writes a `cancel_requested` entry naming the token's `sub`, and ends the run `cancelled`. On the process running the run this happens at once; a run another process holds sees it at its next lease renewal, within 10 seconds.
 - **A finished run** is left as it is.
 

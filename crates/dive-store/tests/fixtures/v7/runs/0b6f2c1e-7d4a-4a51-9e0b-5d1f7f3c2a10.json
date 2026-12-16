@@ -1,0 +1,15 @@
+{
+  "version": 5,
+  "id": "0b6f2c1e-7d4a-4a51-9e0b-5d1f7f3c2a10",
+  "session": "91a400000001",
+  "kind": "plan",
+  "status": "completed",
+  "first_seq": 1,
+  "last_seq": 2,
+  "tenant": "acme",
+  "owner": "ada@example.com",
+  "deployment": "app",
+  "environment": "production",
+  "started_at": 1767312000000,
+  "ended_at": 1767312004000
+}

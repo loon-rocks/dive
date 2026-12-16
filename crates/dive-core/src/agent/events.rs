@@ -58,6 +58,7 @@ pub trait EventSink: Send + Sync {
         _elapsed: Duration,
     ) {
     }
+    fn step_committed(&self, _step: &str, _result: &Value, _branch_steps: usize) {}
     fn subagent_started(&self, _run: u64, _agent: &str, _caller: &str, _input: &Value) {}
     fn subagent_finished(
         &self,
@@ -176,6 +177,11 @@ impl EventSink for TeeSink {
         self.sinks
             .iter()
             .for_each(|s| s.step_finished(call_stack, path, tool, result, is_error, elapsed));
+    }
+    fn step_committed(&self, step: &str, result: &Value, branch_steps: usize) {
+        self.sinks
+            .iter()
+            .for_each(|s| s.step_committed(step, result, branch_steps));
     }
 
     fn subagent_started(&self, run: u64, agent: &str, caller: &str, input: &Value) {

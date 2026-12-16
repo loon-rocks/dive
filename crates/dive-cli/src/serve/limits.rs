@@ -38,6 +38,19 @@ impl Limits {
         self.counts().total
     }
 
+    pub fn free(&self) -> usize {
+        self.max_runs.saturating_sub(self.counts().total)
+    }
+
+    pub fn full_tenants(&self) -> Vec<String> {
+        self.counts()
+            .tenants
+            .iter()
+            .filter(|(_, running)| **running >= self.max_runs_per_tenant)
+            .map(|(tenant, _)| tenant.clone())
+            .collect()
+    }
+
     pub fn acquire(self: &Arc<Self>, tenant: &str) -> Result<Slot, ServeError> {
         let mut counts = self.counts();
         if counts.total >= self.max_runs {
@@ -94,6 +107,14 @@ mod tests {
         drop(first);
         let _again = limits.acquire("acme").unwrap();
         assert_eq!(limits.running(), 2);
+    }
+
+    #[test]
+    fn free_slots_and_full_tenants_follow_the_runs_in_progress() {
+        let limits = Limits::new(3, 1);
+        let _acme = limits.acquire("acme").unwrap();
+        assert_eq!(limits.free(), 2);
+        assert_eq!(limits.full_tenants(), vec!["acme".to_string()]);
     }
 
     #[test]

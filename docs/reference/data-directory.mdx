@@ -15,7 +15,7 @@ Dive keeps its runtime state in one directory, `~/.local/share/dive` by default.
 | `sessions/<id>/entries.jsonl` | A session's history, one entry per line, each belonging to one run. |
 | `sessions/<id>/spans.jsonl` | A session's trace: every call each turn made, at any depth, one span per line. |
 | `sessions/<id>/.lock` | A lock file that keeps concurrent writers in order. |
-| `runs/<run_id>.json` | One run: its session, kind, `status`, the `first_seq` and `last_seq` of its entries, trace id, whether a cancel was asked for and by whom, who started it, and when it started and ended. |
+| `runs/<run_id>.json` | One run: its session, kind, `status`, the `first_seq` and `last_seq` of its entries, trace id, whether a cancel was asked for and by whom, who started it, when it started and ended, and for a resumable run `resumable`, `lost` and its run token. |
 | `threads/` | Conversations from data directories before version 5, left as they were when Dive converted them into sessions. Dive no longer reads them, and a later release will stop keeping them. Storage usage counts sessions and runs, not this folder. |
 | `serve/dev-key.pem` | The development key [`dive serve --dev-key`](/serve/run-tokens#development-tokens) signs and trusts, and the key the run tokens of [dev identities](/tools/guides/call-your-app#test-as-a-user-from-the-desktop-app-or-the-cli) are signed with, created on first use. Only for development. |
 | `serve/dev-key.pub.pem` | The development key's public half, for an app that checks those tokens. `dive dev key` prints it. |
@@ -33,6 +33,7 @@ A session is a chat (`dive ask`, `dive chat`, the workbench) or a plan run (`div
 - A session has at most one run at a time. A run claims the session when it starts, and a second turn while one is running is refused as busy.
 - The process running a run holds a lease on it, renewed every 10 seconds and good for 30. Every write the run makes checks that the lease is still its own. A process that can't renew for 25 seconds stops its run and writes nothing more.
 - When a lease runs out because its process stopped, the next Dive to open the data directory closes the run: a chat turn as `failed`, a plan run as `interrupted`. An interrupted plan run keeps its session.
+- A plan run [`dive serve`](/serve/overview#how-it-runs) started is resumable instead: a shutdown or an expired lease sets it `queued`, keeping its session, and another `dive serve` takes it with a new lease and continues it. Its run file records `resumable`, `lost` (how many times its lease ran out) and the run token it started with, which is removed when the run ends. A fourth expired lease ends it `failed`.
 - A cancel asked for from another process is stored on the run. The process running it sees the request at its next renewal and stops after the tool call in progress. When no process holds the run, the cancel closes it straight away.
 
 ## Session projects
@@ -73,7 +74,10 @@ Each line of `entries.jsonl` is one entry, written as soon as it finishes. Every
 | `agent_started`, `agent_finished` | A subagent call: `agent`, `caller` and `input` when it starts, then its messages with the path `agent:<name>`, then `agent`, `output` and `final` when it ends. |
 | `cancel_requested` | Someone asked to cancel the run: `by`. |
 | `step_started`, `step_finished` | A plan step starting and finishing: `step` (its id, such as `E3` or `E3/do.2/E10`), then `tool` and the rendered `input` when it starts, and `output` and `is_error` when it finishes. The entry's `path` is `step:<id>`, prefixed with `plan:<name>/` for each plan the step was called from. Only runs started by [`dive serve`](/serve/overview) write them for now. |
-| `plan_started`, `plan_finished`, `item_started`, `item_finished`, `tool_called`, `ask`, `answer`, `compaction`, `run_resumed` | Reserved for the steps of plan runs and later features. Dive doesn't write them yet. |
+| `checkpoint` | A top-level plan step's result, written when the step finishes: `step`, `result`, and `branch_steps`, the steps run inside branches and bodies so far. A resumed run starts from these. Only resumable runs write them. |
+| `run_requeued` | The run went back to the queue: `reason`, and `lost: true` when its lease ran out rather than its process shutting down. |
+| `run_resumed` | A process took the queued run and continues it: `generation`, its new lease's number. |
+| `plan_started`, `plan_finished`, `item_started`, `item_finished`, `tool_called`, `ask`, `answer`, `compaction` | Reserved for the steps of plan runs and later features. Dive doesn't write them yet. |
 
 A user's `message` entry carries `images` when images were attached to it: their [file references](/integrating/mcp/guides/images-and-files), such as `blob:sha256-….png`. Dive loads those files and sends them to the model with the message on every turn.
 
