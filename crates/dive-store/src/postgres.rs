@@ -338,11 +338,18 @@ impl PgStore {
         let session = session_for(&mut tx, &lease.session, "update")
             .await?
             .ok_or(FenceError::LeaseLost)?;
-        let run = run_in(&mut tx, &lease.run)
-            .await?
-            .ok_or(FenceError::LeaseLost)?;
-        ops::fence(&session, lease)?;
-        Ok((tx, session, run, now))
+        let run = run_in(&mut tx, &lease.run).await?;
+        let fenced = match run {
+            Some(run) => ops::fence(&session, lease).map(|()| run),
+            None => Err(FenceError::LeaseLost),
+        };
+        match fenced {
+            Ok(run) => Ok((tx, session, run, now)),
+            Err(error) => {
+                tx.rollback().await.map_err(db)?;
+                Err(error)
+            }
+        }
     }
 
     async fn existing_run(&self, id: &str) -> Result<Option<String>, StoreError> {
@@ -630,7 +637,10 @@ impl Store for PgStore {
         let last = last_seq(&mut tx, &session_id).await?;
         let entry = match ops::answer(&mut session, &mut meta, last, answer, now) {
             Ok(entry) => entry,
-            Err(outcome) => return Ok(outcome),
+            Err(outcome) => {
+                tx.rollback().await.map_err(db)?;
+                return Ok(outcome);
+            }
         };
         write_run(&mut tx, &meta).await?;
         write_session(&mut tx, &session).await?;
