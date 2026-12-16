@@ -59,7 +59,7 @@ run = "cargo build --release"
 [tasks.install]
 description = "Built and install a release binary on the system (re-signed with $DIVE_DEV_SIGN_IDENTITY on macOS when it is set)"
 run = [
-    "cargo install --path crates/dive-cli",
+    "cargo install --locked --path crates/dive-cli",
     '''
 if [ -n "${DIVE_DEV_SIGN_IDENTITY:-${GRAPH_DEV_SIGN_IDENTITY:-}}" ] && [ "$(uname -s)" = "Darwin" ]; then
   installed="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/dive"
