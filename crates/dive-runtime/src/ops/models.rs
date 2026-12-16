@@ -38,6 +38,7 @@ pub enum Origin {
 pub enum KeyState {
     None,
     Set,
+    InEnv,
     Missing,
     InFile,
     Unreadable,
@@ -304,20 +305,26 @@ pub(crate) fn key_state(
         return (Vec::new(), KeyState::InFile);
     }
     let names: Vec<String> = references.iter().map(|r| r.name.to_string()).collect();
-    let all_set = references.iter().all(|reference| {
-        reference.default.is_some()
-            || resolver
+    let found: Vec<_> = references
+        .iter()
+        .map(|reference| {
+            resolver
                 .resolve(reference.name)
-                .is_some_and(|found| !found.value.is_empty())
-    });
-    (
-        names,
-        if all_set {
-            KeyState::Set
-        } else {
-            KeyState::Missing
-        },
-    )
+                .filter(|found| !found.value.is_empty())
+                .map(|found| found.source)
+        })
+        .collect();
+    let all_set = references
+        .iter()
+        .zip(&found)
+        .all(|(reference, found)| found.is_some() || reference.default.is_some());
+    let from_env = found.contains(&Some(dive_config::secrets::Origin::Env));
+    let state = match (all_set, from_env) {
+        (false, _) => KeyState::Missing,
+        (true, true) => KeyState::InEnv,
+        (true, false) => KeyState::Set,
+    };
+    (names, state)
 }
 
 pub fn view_layers(layers: &Layers, resolver: &dyn SecretSource) -> ModelsView {

@@ -48,6 +48,8 @@ pub struct StorageView {
     pub env_override: Option<String>,
     pub url: Option<KeyEntry>,
     pub url_origin: Option<Origin>,
+    pub max_connections: Option<u32>,
+    pub max_connections_origin: Option<Origin>,
     pub data_dir: Option<String>,
     pub data_dir_origin: Option<Origin>,
     pub files: Option<FilesEntry>,
@@ -69,6 +71,7 @@ pub struct FilesEdit {
 pub struct StorageEdit {
     pub state: Option<StorageBackend>,
     pub url: Option<String>,
+    pub max_connections: Option<u32>,
     pub data_dir: Option<String>,
     pub files: Option<FilesEdit>,
 }
@@ -100,6 +103,7 @@ pub struct StorageUsage {
 struct Merged {
     state: Option<(toml::Value, Origin)>,
     url: Option<(toml::Value, Origin)>,
+    max_connections: Option<(toml::Value, Origin)>,
     data_dir: Option<(toml::Value, Origin)>,
     files: Option<(toml::Value, Origin)>,
     problems: Vec<String>,
@@ -109,6 +113,7 @@ fn read_layers(layers: &Layers) -> Merged {
     let mut merged = Merged {
         state: None,
         url: None,
+        max_connections: None,
         data_dir: None,
         files: None,
         problems: Vec::new(),
@@ -132,6 +137,9 @@ fn read_layers(layers: &Layers) -> Merged {
         }
         if let Some(url) = storage.and_then(|storage| storage.get("url")) {
             merged.url = Some((url.clone(), origin));
+        }
+        if let Some(max) = storage.and_then(|storage| storage.get("max_connections")) {
+            merged.max_connections = Some((max.clone(), origin));
         }
         if let Some(dir) = table
             .get("settings")
@@ -194,6 +202,17 @@ pub fn view_layers(layers: &Layers, resolver: &dyn SecretSource) -> StorageView 
         }
         None => (None, None),
     };
+    let (max_connections, max_connections_origin) = match merged.max_connections {
+        Some((toml::Value::Integer(max), origin)) if max >= 1 => {
+            (u32::try_from(max).ok(), Some(origin))
+        }
+        Some((_, origin)) => {
+            problems
+                .push("[storage].max_connections must be a whole number of at least 1".to_string());
+            (None, Some(origin))
+        }
+        None => (None, None),
+    };
     let (data_dir, data_dir_origin) = match merged.data_dir {
         Some((toml::Value::String(dir), origin)) => (Some(dir), Some(origin)),
         Some((_, origin)) => {
@@ -230,6 +249,8 @@ pub fn view_layers(layers: &Layers, resolver: &dyn SecretSource) -> StorageView 
         env_override: None,
         url,
         url_origin,
+        max_connections,
+        max_connections_origin,
         data_dir,
         data_dir_origin,
         files,
@@ -270,6 +291,14 @@ pub fn save_in(layers: &Layers, change: &StorageEdit) -> Result<()> {
             }
         }
         set_optional(storage, "url", change.url.as_deref());
+        match change.max_connections {
+            Some(max) => {
+                storage.insert("max_connections", value(i64::from(max.max(1))));
+            }
+            None => {
+                storage.remove("max_connections");
+            }
+        }
         match &change.files {
             Some(files) => {
                 let backend = files.backend;
