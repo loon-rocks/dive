@@ -30,7 +30,7 @@ secret_access_key = "${DIVE_S3_SECRET_ACCESS_KEY}"
 ```
 
 - `url` is a Postgres connection URL. It expands `${NAME}`, so the password stays out of the file. An unset name stops the store from opening and names the variable.
-- `max_connections` caps each process's connections. The default is 10.
+- `max_connections` caps each process's connections. The default is 10, and a value below 1 counts as 1.
 - Postgres keeps no files, so `[storage.files]` must say where files that tools return go. Use `s3` when replicas run on different machines.
 - `DIVE_STORAGE=postgres` picks the Postgres store for one process without changing the file.
 

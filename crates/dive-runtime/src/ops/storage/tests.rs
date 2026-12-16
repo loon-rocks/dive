@@ -115,6 +115,7 @@ fn saving_writes_the_project_layer_and_keeps_its_comments() {
         &StorageEdit {
             state: Some(StorageBackend::File),
             url: None,
+            max_connections: None,
             data_dir: Some("~/elsewhere".into()),
             files: Some(s3_edit()),
         },
@@ -290,6 +291,58 @@ fn the_postgres_url_shows_its_secret_and_where_it_was_set() {
     let set = MemorySecrets::store().with(POSTGRES_URL_NAME, "postgres://x");
     let view = view_layers(&layers, &set);
     assert_eq!(view.url.unwrap().state, KeyState::Set);
+    let exported = MemorySecrets::env().with(POSTGRES_URL_NAME, "postgres://x");
+    let view = view_layers(&layers, &exported);
+    assert_eq!(view.url.unwrap().state, KeyState::InEnv);
+}
+
+#[test]
+fn the_pool_size_shows_where_it_was_set_and_saves_and_clears() {
+    let global = "version = 5\n\n[storage]\nbackend = \"postgres\"\nmax_connections = 4\n";
+    let (_dir, layers) = layers(global, None);
+    let view = view_layers(&layers, &resolver());
+    assert_eq!(view.max_connections, Some(4));
+    assert_eq!(view.max_connections_origin, Some(Origin::Global));
+    save_in(
+        &layers,
+        &StorageEdit {
+            state: Some(StorageBackend::Postgres),
+            max_connections: Some(2),
+            ..StorageEdit::default()
+        },
+    )
+    .unwrap();
+    let view = view_layers(&layers, &resolver());
+    assert_eq!(view.max_connections, Some(2));
+    assert_eq!(view.max_connections_origin, Some(Origin::Workspace));
+    save_in(
+        &layers,
+        &StorageEdit {
+            state: Some(StorageBackend::Postgres),
+            ..StorageEdit::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !text(&layers).contains("max_connections"),
+        "{}",
+        text(&layers)
+    );
+}
+
+#[test]
+fn a_pool_size_below_one_is_a_problem() {
+    let global = "version = 5\n\n[storage]\nmax_connections = 0\n";
+    let (_dir, layers) = layers(global, None);
+    let view = view_layers(&layers, &resolver());
+    assert_eq!(view.max_connections, None);
+    assert!(
+        view.problems
+            .iter()
+            .any(|problem| problem.contains("max_connections")),
+        "{:?}",
+        view.problems
+    );
 }
 
 #[test]
