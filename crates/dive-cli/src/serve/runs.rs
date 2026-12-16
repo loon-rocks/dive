@@ -1,12 +1,13 @@
 use super::auth::{Caller, Claims};
 use super::error::{ErrorBody, ServeError};
 use super::AppState;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
-use dive_core::store::{RunMeta, RunStatus};
+use dive_core::store::{Answer, AnswerOutcome, Question, RunMeta, RunStatus, SealedToken};
 use dive_runtime::ops::run::{self, Outcome, RunView};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 use utoipa::ToSchema;
@@ -32,6 +33,39 @@ pub struct RunBody {
     #[schema(example = "2026-11-11T17:02:11Z")]
     pub started_at: String,
     pub ended_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question: Option<QuestionBody>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct QuestionBody {
+    #[schema(example = "step:approve")]
+    pub path: String,
+    pub prompt: String,
+    #[schema(value_type = Object)]
+    pub schema: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub default: Option<Value>,
+}
+
+impl From<Question> for QuestionBody {
+    fn from(question: Question) -> Self {
+        Self {
+            path: question.path,
+            prompt: question.prompt,
+            schema: question.schema,
+            default: question.default,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct AnswerBody {
+    #[schema(example = "step:approve")]
+    pub path: Option<String>,
+    #[schema(value_type = Option<Object>)]
+    pub answer: Option<Value>,
 }
 
 impl From<RunView> for RunBody {
@@ -50,6 +84,7 @@ impl From<RunView> for RunBody {
             usage: view.usage,
             started_at: view.started_at,
             ended_at: view.ended_at,
+            question: view.question.map(QuestionBody::from),
         }
     }
 }
@@ -116,11 +151,102 @@ pub async fn cancel(
 ) -> Result<(StatusCode, Json<RunBody>), ServeError> {
     caller.claims.require("runs:cancel")?;
     let meta = owned_run(&state, &caller.claims, &run).await?;
-    if !matches!(meta.status, RunStatus::Running | RunStatus::Queued) {
+    if !matches!(
+        meta.status,
+        RunStatus::Running | RunStatus::Queued | RunStatus::Suspended
+    ) {
         return Ok((StatusCode::ACCEPTED, body(&state, &meta).await?));
     }
     state.store.request_cancel(&run, &caller.claims.sub).await?;
     state.cancel_here(&run, &caller.claims.sub);
     let meta = owned_run(&state, &caller.claims, &run).await?;
     Ok((StatusCode::ACCEPTED, body(&state, &meta).await?))
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/runs/{run}/answers",
+    tag = "runs",
+    params(("run" = String, Path, description = "The run's id")),
+    request_body = AnswerBody,
+    security(("run_token" = [])),
+    responses(
+        (status = 202, description = "The answer was recorded and the run is queued to continue", body = RunBody),
+        (status = 400, description = "bad_request", body = ErrorBody),
+        (status = 401, description = "invalid_token", body = ErrorBody),
+        (status = 403, description = "forbidden", body = ErrorBody),
+        (status = 404, description = "not_found", body = ErrorBody),
+        (status = 409, description = "not_asking", body = ErrorBody),
+        (status = 422, description = "invalid_input", body = ErrorBody),
+    )
+)]
+pub async fn answer(
+    State(state): State<Arc<AppState>>,
+    Path(run): Path<String>,
+    caller: Caller,
+    request: Result<Json<AnswerBody>, JsonRejection>,
+) -> Result<(StatusCode, Json<RunBody>), ServeError> {
+    let claims = &caller.claims;
+    let meta = owned_run(&state, claims, &run).await?;
+    if meta.owner != claims.sub {
+        return Err(ServeError::Forbidden(
+            "only the user who started a run can answer it".into(),
+        ));
+    }
+    if claims.jti.as_deref() != Some(run.as_str()) {
+        return Err(ServeError::Forbidden(
+            "an answer brings a fresh run token whose jti is the run's id".into(),
+        ));
+    }
+    let Json(request) =
+        request.map_err(|rejection| ServeError::BadRequest(rejection.body_text()))?;
+    let path = request
+        .path
+        .ok_or_else(|| ServeError::BadRequest("the body needs the question's `path`".into()))?;
+    let value = request
+        .answer
+        .ok_or_else(|| ServeError::BadRequest("the body needs an `answer`".into()))?;
+    let Some(question) = meta
+        .asking
+        .as_ref()
+        .filter(|_| meta.status == RunStatus::Suspended)
+    else {
+        return Err(ServeError::NotAsking(format!(
+            "run {run} isn't waiting for an answer"
+        )));
+    };
+    if question.path != path {
+        return Err(not_this_question(&run, &question.path));
+    }
+    if let Some(problem) = dive_core::pipeline::answer_problem(&value, &question.schema) {
+        return Err(ServeError::InvalidInput {
+            message: "the answer doesn't match the question's schema".into(),
+            problems: vec![problem],
+        });
+    }
+    let answer = Answer {
+        path,
+        by: claims.sub.clone(),
+        value,
+        token: Some(SealedToken::new(caller.token.clone())),
+    };
+    match state.store.answer(&run, &answer).await? {
+        AnswerOutcome::Queued => {}
+        AnswerOutcome::NotAsking => {
+            return Err(ServeError::NotAsking(format!(
+                "run {run} isn't waiting for an answer"
+            )))
+        }
+        AnswerOutcome::OtherQuestion(asking) => return Err(not_this_question(&run, &asking)),
+    }
+    let resumer = Arc::clone(&state);
+    tokio::spawn(async move { resumer.resume_queued().await });
+    let meta = owned_run(&state, claims, &run).await?;
+    Ok((StatusCode::ACCEPTED, body(&state, &meta).await?))
+}
+
+fn not_this_question(run: &str, asking: &str) -> ServeError {
+    ServeError::NotAsking(format!(
+        "run {run} is waiting for an answer at {asking}, not this one"
+    ))
 }

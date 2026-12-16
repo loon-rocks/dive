@@ -1,7 +1,8 @@
 use crate::session::{self as ops, Cancel};
 use dive_core::store::{
-    check_batch, Attachment, CancelOutcome, Claimed, Entry, FenceError, Lease, NewSession, Reaped,
-    Renewal, RunEnded, RunMeta, SessionMeta, Span, StartError, StartRun, StoreError,
+    check_batch, Answer, AnswerOutcome, Attachment, CancelOutcome, Claimed, Entry, FenceError,
+    Lease, NewSession, Question, Reaped, Renewal, RunEnded, RunMeta, SessionMeta, Span, StartError,
+    StartRun, StoreError,
 };
 use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
@@ -471,6 +472,46 @@ impl Layout {
         self.write_run(&run)?;
         write_session(&dir, &meta)?;
         Ok(())
+    }
+
+    pub fn suspend(&self, lease: &Lease, question: &Question, now: i64) -> Result<(), FenceError> {
+        let (_guard, dir, mut meta, mut run) = self.fenced(lease)?;
+        let (_, last) = Self::messages(&dir, &run.id)?;
+        let entry = ops::suspend(&mut meta, &mut run, last, question, now);
+        append_to(
+            &dir.join(ENTRIES_FILE),
+            &json_lines(std::slice::from_ref(&entry), "entry")?,
+        )?;
+        self.write_run(&run)?;
+        write_session(&dir, &meta)?;
+        Ok(())
+    }
+
+    pub fn answer(
+        &self,
+        run_id: &str,
+        answer: &Answer,
+        now: i64,
+    ) -> Result<AnswerOutcome, StoreError> {
+        let run = self
+            .read_run(run_id)?
+            .ok_or_else(|| StoreError(format!("no run {run_id}")))?;
+        let (_guard, dir, mut meta) = self.locked(&run.session)?;
+        let mut run = self
+            .read_run(run_id)?
+            .ok_or_else(|| StoreError(format!("no run {run_id}")))?;
+        let (_, last) = Self::messages(&dir, run_id)?;
+        let entry = match ops::answer(&mut meta, &mut run, last, answer, now) {
+            Ok(entry) => entry,
+            Err(outcome) => return Ok(outcome),
+        };
+        append_to(
+            &dir.join(ENTRIES_FILE),
+            &json_lines(std::slice::from_ref(&entry), "entry")?,
+        )?;
+        self.write_run(&run)?;
+        write_session(&dir, &meta)?;
+        Ok(AnswerOutcome::Queued)
     }
 
     pub fn claim_queued(

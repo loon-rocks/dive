@@ -99,6 +99,10 @@ dive plan run pick_changes </dev/null
 
 A blank answer in the terminal declines the question and gives the same result.
 
+## Answer through dive serve
+
+Under [`dive serve`](/serve/overview#how-it-runs) the step never falls back to `default`. The run is suspended with the question until the user who started it answers through [`POST /v1/runs/{run}/answers`](/serve/api#answer-a-question), then continues from that step.
+
 ## Related guides
 
 <CardGroup cols={2}>

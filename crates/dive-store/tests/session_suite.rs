@@ -70,6 +70,8 @@ on_every_backend!(
     a_requeued_run_is_claimed_once_and_its_old_lease_is_fenced,
     the_reaper_requeues_a_resumable_plan_run_until_it_has_lost_too_often,
     claims_skip_full_tenants_and_a_cancel_ends_a_queued_run,
+    a_suspended_run_waits_for_its_answer_then_queues_once_with_the_new_token,
+    a_cancel_ends_a_suspended_run_and_a_late_answer_finds_nothing_to_answer,
     spans_and_attachments_live_on_the_session,
     tool_shapes_upsert_and_count,
     entries_keep_every_kind_their_stamps_and_their_envelope,

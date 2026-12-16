@@ -74,7 +74,7 @@ A file of [steps](#step) wired together by their results. Each step's input draw
 
 ## Run
 
-One turn of a chat [session](#session), or one run of a [plan](#plan). A run opens with its input and who started it and closes with how it ended: completed, failed, cancelled or interrupted. A plan run `dive serve` started can wait as queued in between, when it moves to another process. Only completed runs reach an [agent](#agent)'s next turn. See [Manage sessions](/agents/guides/sessions).
+One turn of a chat [session](#session), or one run of a [plan](#plan). A run opens with its input and who started it and closes with how it ended: completed, failed, cancelled or interrupted. A plan run `dive serve` started can wait in between: suspended at an `ask` until its user answers, or queued while it moves to another process. Only completed runs reach an [agent](#agent)'s next turn. See [Manage sessions](/agents/guides/sessions).
 
 ## Session
 

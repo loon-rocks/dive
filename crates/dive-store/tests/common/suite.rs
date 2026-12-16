@@ -1,8 +1,8 @@
 use dive_core::run::Identity;
 use dive_core::store::{
-    lost_too_often, CancelOutcome, Entry, EntryBody, FenceError, Lease, NewEntry, NewSession, Page,
-    RunEnded, RunStarted, RunStatus, SealedToken, SessionFilter, SessionKind, Span, StartError,
-    StartRun, Store, LEASE_EXPIRES_AFTER, MAX_LOST,
+    lost_too_often, Answer, AnswerOutcome, CancelOutcome, Entry, EntryBody, FenceError, Lease,
+    NewEntry, NewSession, Page, Question, RunEnded, RunStarted, RunStatus, SealedToken,
+    SessionFilter, SessionKind, Span, StartError, StartRun, Store, LEASE_EXPIRES_AFTER, MAX_LOST,
 };
 use dive_llm::types::ChatMessage;
 use dive_store::Clock;
@@ -95,6 +95,8 @@ fn kinds(entries: &[Entry]) -> Vec<&'static str> {
             EntryBody::CancelRequested { .. } => "cancel_requested",
             EntryBody::RunRequeued { .. } => "run_requeued",
             EntryBody::RunResumed { .. } => "run_resumed",
+            EntryBody::Ask { .. } => "ask",
+            EntryBody::Answer { .. } => "answer",
             _ => "other",
         })
         .collect()
@@ -461,6 +463,119 @@ async fn plan(store: &dyn Store) -> String {
         .await
         .unwrap()
         .id
+}
+
+fn question(path: &str) -> Question {
+    Question {
+        path: path.to_string(),
+        prompt: "Ship it?".to_string(),
+        schema: serde_json::json!({"type": "object", "properties": {"ok": {"type": "boolean"}}}),
+        default: None,
+    }
+}
+
+fn answer(path: &str, token: Option<&str>) -> Answer {
+    Answer {
+        path: path.to_string(),
+        by: "ada".to_string(),
+        value: serde_json::json!({"ok": true}),
+        token: token.map(SealedToken::new),
+    }
+}
+
+pub async fn a_suspended_run_waits_for_its_answer_then_queues_once_with_the_new_token(h: &Handles) {
+    let session = plan(h.one.as_ref()).await;
+    let lease = h
+        .one
+        .start_run(resumable("r", &session, "one"))
+        .await
+        .unwrap();
+    h.one
+        .suspend(&lease, &question("step:approve"))
+        .await
+        .unwrap();
+    let run = h.one.get_run("r").await.unwrap().unwrap();
+    assert_eq!(run.status, RunStatus::Suspended, "{}", h.name);
+    assert_eq!(run.asking, Some(question("step:approve")), "{}", h.name);
+    assert!(matches!(
+        h.one.renew(&lease).await,
+        Err(FenceError::LeaseLost)
+    ));
+    assert!(h.two.claim_queued("two", 5, &[]).await.unwrap().is_empty());
+    assert_eq!(h.two.reap_expired(5).await.unwrap().len(), 0, "{}", h.name);
+    assert_eq!(
+        h.two
+            .answer("r", &answer("step:other", Some("fresh")))
+            .await
+            .unwrap(),
+        AnswerOutcome::OtherQuestion("step:approve".to_string()),
+        "{}",
+        h.name
+    );
+    let reply = answer("step:approve", Some("fresh"));
+    let (a, b) = tokio::join!(h.one.answer("r", &reply), h.two.answer("r", &reply));
+    let mut outcomes = vec![a.unwrap(), b.unwrap()];
+    outcomes.sort_by_key(|outcome| outcome != &AnswerOutcome::Queued);
+    assert_eq!(
+        outcomes,
+        vec![AnswerOutcome::Queued, AnswerOutcome::NotAsking],
+        "{}",
+        h.name
+    );
+    let claim = h.two.claim_queued("two", 5, &[]).await.unwrap().remove(0);
+    assert_eq!(claim.run.asking, None, "{}", h.name);
+    assert_eq!(
+        claim.run.token.as_ref().map(SealedToken::expose),
+        Some("fresh"),
+        "{}",
+        h.name
+    );
+    h.two
+        .end_run(&claim.lease, RunEnded::completed(None))
+        .await
+        .unwrap();
+    let entries = h.one.load_entries(&session, None).await.unwrap();
+    assert_eq!(
+        kinds(&entries),
+        ["run_started", "ask", "answer", "run_resumed", "run_ended"],
+        "{}",
+        h.name
+    );
+    assert_eq!(entries[1].path, "step:approve", "{}", h.name);
+    assert_eq!(entries[2].author, "ada", "{}", h.name);
+    assert_eq!(entries[2].path, "step:approve", "{}", h.name);
+}
+
+pub async fn a_cancel_ends_a_suspended_run_and_a_late_answer_finds_nothing_to_answer(h: &Handles) {
+    let session = plan(h.one.as_ref()).await;
+    let lease = h
+        .one
+        .start_run(resumable("r", &session, "one"))
+        .await
+        .unwrap();
+    h.one
+        .suspend(&lease, &question("step:approve"))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.two.request_cancel("r", "ada").await.unwrap(),
+        CancelOutcome::Ended,
+        "{}",
+        h.name
+    );
+    let run = h.one.get_run("r").await.unwrap().unwrap();
+    assert_eq!(run.status, RunStatus::Cancelled, "{}", h.name);
+    assert_eq!(run.asking, None, "{}", h.name);
+    assert_eq!(run.token, None, "{}", h.name);
+    assert_eq!(
+        h.one
+            .answer("r", &answer("step:approve", None))
+            .await
+            .unwrap(),
+        AnswerOutcome::NotAsking,
+        "{}",
+        h.name
+    );
 }
 
 pub async fn a_requeued_run_is_claimed_once_and_its_old_lease_is_fenced(h: &Handles) {

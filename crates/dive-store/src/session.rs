@@ -1,8 +1,8 @@
 use dive_core::store::{
-    cancel_entry, ended_entry, lease_expiry, lost_too_often, messages_in, reaped_ending,
-    requeued_entry, resumed_entry, CancelOutcome, Entry, FenceError, Lease, Reaped, Renewal,
-    RunEnded, RunMeta, RunStatus, SessionKind, SessionMeta, StartError, StartRun, LOST_REASON,
-    MAX_LOST,
+    answer_entry, ask_entry, cancel_entry, ended_entry, lease_expiry, lost_too_often, messages_in,
+    reaped_ending, requeued_entry, resumed_entry, Answer, AnswerOutcome, CancelOutcome, Entry,
+    FenceError, Lease, Question, Reaped, Renewal, RunEnded, RunMeta, RunStatus, SessionKind,
+    SessionMeta, StartError, StartRun, LOST_REASON, MAX_LOST,
 };
 use std::sync::Arc;
 
@@ -84,6 +84,7 @@ pub fn finish(
     run.last_seq = Some(seq);
     run.ended_at = Some(now);
     run.token = None;
+    run.asking = None;
     session.lease_holder = None;
     session.lease_expires_at = None;
     if keeps_claim {
@@ -124,7 +125,7 @@ pub fn cancel(
     if !claimed
         || !matches!(
             run.status,
-            RunStatus::Running | RunStatus::Interrupted | RunStatus::Queued
+            RunStatus::Running | RunStatus::Interrupted | RunStatus::Queued | RunStatus::Suspended
         )
     {
         return Cancel::NotRunning;
@@ -200,6 +201,47 @@ pub fn requeue(
     session.lease_generation += 1;
     session.updated_at = session.updated_at.max(now);
     requeued_entry(&run.id, last_seq + 1, now, reason, lost)
+}
+
+pub fn suspend(
+    session: &mut SessionMeta,
+    run: &mut RunMeta,
+    last_seq: u64,
+    question: &Question,
+    now: i64,
+) -> Entry {
+    run.status = RunStatus::Suspended;
+    run.asking = Some(question.clone());
+    session.lease_holder = None;
+    session.lease_expires_at = None;
+    session.lease_generation += 1;
+    session.updated_at = session.updated_at.max(now);
+    ask_entry(&run.id, last_seq + 1, now, question)
+}
+
+pub fn answer(
+    session: &mut SessionMeta,
+    run: &mut RunMeta,
+    last_seq: u64,
+    answer: &Answer,
+    now: i64,
+) -> Result<Entry, AnswerOutcome> {
+    let waiting = run.status == RunStatus::Suspended
+        && session.active_run.as_deref() == Some(run.id.as_str())
+        && session.lease_holder.is_none();
+    let Some(asking) = run.asking.as_ref().filter(|_| waiting) else {
+        return Err(AnswerOutcome::NotAsking);
+    };
+    if asking.path != answer.path {
+        return Err(AnswerOutcome::OtherQuestion(asking.path.clone()));
+    }
+    run.status = RunStatus::Queued;
+    run.asking = None;
+    if answer.token.is_some() {
+        run.token = answer.token.clone();
+    }
+    session.updated_at = session.updated_at.max(now);
+    Ok(answer_entry(&run.id, last_seq + 1, now, answer))
 }
 
 pub fn queued(session: &SessionMeta, run: &RunMeta) -> bool {
