@@ -8,7 +8,7 @@ keywords: ["dive serve", "postgres", "replicas", "storage", "migrate"]
 By default `dive serve` keeps sessions and runs as files in its data directory, which only one process can use. With the Postgres store, every replica reads and writes one database:
 
 - A run started on one replica can be read, followed and cancelled through any other.
-- A replica that stops renewing its runs' leases has them ended `interrupted` by whichever replica checks next.
+- A replica that stops renewing its runs' leases has them put back in the queue by whichever replica checks next, and another replica resumes them from their last checkpoint.
 - Two starts on one session from different replicas give one run and one `409 busy`.
 
 ## Configure it

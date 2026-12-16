@@ -436,8 +436,10 @@ async fn a_watcher_that_reconnects_with_last_event_id_gets_every_later_entry_onc
             "run_started",
             "step_started",
             "step_finished",
+            "checkpoint",
             "step_started",
             "step_finished",
+            "checkpoint",
             "run_ended"
         ]
     );
@@ -540,7 +542,7 @@ async fn at_max_runs_readiness_turns_false_and_starts_get_at_capacity() {
 }
 
 #[tokio::test]
-async fn draining_interrupts_running_plan_runs_at_a_step_boundary() {
+async fn draining_puts_running_plan_runs_back_in_the_queue_at_a_step_boundary() {
     let h = harness(4, 4);
     let (_, started) = h.start("naps", "acme", json!({})).await;
     let run = started["run_id"].as_str().unwrap().to_string();
@@ -551,12 +553,101 @@ async fn draining_interrupts_running_plan_runs_at_a_step_boundary() {
         .await
         .unwrap();
     let meta = h.state.store.get_run(&run).await.unwrap().unwrap();
-    assert_eq!(meta.status, RunStatus::Interrupted);
+    assert_eq!(meta.status, RunStatus::Queued);
+    assert_eq!(meta.lost, 0);
     let (status, body) = h.start("stamp", "acme", json!({"issue": "x"})).await;
     assert_eq!(
         (status, code(&body)),
         (StatusCode::SERVICE_UNAVAILABLE, "shutting_down")
     );
+}
+
+#[tokio::test]
+async fn cancelling_a_queued_run_ends_it_cancelled_and_nothing_resumes_it() {
+    let h = harness(4, 4);
+    let (_, started) = h.start("naps", "acme", json!({})).await;
+    let run = started["run_id"].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    h.state.drain();
+    tokio::time::timeout(Duration::from_secs(5), h.state.wait_for_runs())
+        .await
+        .unwrap();
+    let (status, body) = h
+        .post(&format!("/v1/runs/{run}/cancel"), &h.reader("acme"), "")
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["status"], "cancelled", "{body}");
+    assert!(h
+        .state
+        .store
+        .claim_queued("again", 5, &[])
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+fn peer(h: &Harness) -> Arc<AppState> {
+    AppState::new(
+        h.state.runtime.clone(),
+        h.state.store.clone(),
+        h.state.verifier.clone(),
+        &dive_config::ServeConfig::default(),
+        false,
+    )
+}
+
+#[tokio::test]
+async fn another_server_resumes_a_drained_run_after_its_last_finished_step() {
+    let h = harness(4, 4);
+    let (_, started) = h.start("naps", "acme", json!({})).await;
+    let run = started["run_id"].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    h.state.drain();
+    tokio::time::timeout(Duration::from_secs(5), h.state.wait_for_runs())
+        .await
+        .unwrap();
+    let other = peer(&h);
+    other.resume_queued().await;
+    tokio::time::timeout(Duration::from_secs(10), other.wait_for_runs())
+        .await
+        .unwrap();
+    let body = h.finished(&run, "acme").await;
+    assert_eq!(body["status"], "completed", "{body}");
+    let events = h.sse(&run, "acme", None).await;
+    let entries: Vec<&Value> = events
+        .iter()
+        .filter(|(_, event, _)| event == "entry")
+        .map(|(_, _, data)| data)
+        .collect();
+    let started_steps: Vec<&str> = entries
+        .iter()
+        .filter(|data| data["kind"] == "step_started")
+        .map(|data| data["step"].as_str().unwrap())
+        .collect();
+    assert_eq!(started_steps, ["a", "b"], "{entries:?}");
+    let kinds: Vec<&str> = entries
+        .iter()
+        .map(|data| data["kind"].as_str().unwrap())
+        .filter(|kind| kind.starts_with("run_") || *kind == "checkpoint")
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "run_started",
+            "checkpoint",
+            "run_requeued",
+            "run_resumed",
+            "checkpoint",
+            "run_ended"
+        ],
+        "{entries:?}"
+    );
+    assert!(other
+        .store
+        .claim_queued("again", 5, &[])
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
@@ -671,7 +762,7 @@ async fn forcing_ends_a_run_stuck_in_a_tool_as_interrupted() {
         .await
         .unwrap();
     let meta = h.state.store.get_run(&run).await.unwrap().unwrap();
-    assert_eq!(meta.status, RunStatus::Interrupted);
+    assert_eq!(meta.status, RunStatus::Queued);
 }
 
 #[tokio::test]
@@ -705,6 +796,8 @@ async fn the_reaper_ends_a_run_whose_writer_went_away() {
             kind: dive_core::store::SessionKind::Plan,
             holder: "gone".into(),
             token_expires_at: None,
+            resumable: false,
+            token: None,
             started: dive_core::store::RunStarted {
                 input: json!({}),
                 identity,
@@ -794,6 +887,65 @@ async fn an_http_tool_receives_the_start_token_as_its_bearer_token() {
         sent(&calls, "authorization"),
         Some(format!("Bearer {token}"))
     );
+}
+
+#[tokio::test]
+async fn a_resumed_run_sends_its_http_tools_the_token_it_started_with() {
+    let (base, calls) = app_server().await;
+    let h = http_harness(&base, true);
+    let identity =
+        dive_runtime::identity::serve(&h.state.runtime.config.identity, "ada", "acme").unwrap();
+    let doc = h
+        .state
+        .runtime
+        .plan_docs()
+        .docs
+        .into_iter()
+        .find(|doc| doc.identifier == "lookup")
+        .unwrap();
+    let store = h.state.store.clone();
+    let session = store
+        .create_session(dive_core::store::NewSession::plan(
+            "Lookup", "lookup", &identity,
+        ))
+        .await
+        .unwrap();
+    let lease = store
+        .start_run(dive_core::store::StartRun {
+            run_id: "queued".into(),
+            session: session.id.clone(),
+            kind: dive_core::store::SessionKind::Plan,
+            holder: "gone".into(),
+            token_expires_at: None,
+            resumable: true,
+            token: Some(dive_core::store::SealedToken::new("first-token")),
+            started: dive_core::store::RunStarted {
+                input: json!({}),
+                identity,
+                trace_id: None,
+                plan: serde_json::to_value(&doc).ok(),
+                synthetic: false,
+                catalog: None,
+            },
+        })
+        .await
+        .unwrap();
+    store
+        .requeue(&lease, "the process shut down")
+        .await
+        .unwrap();
+    h.state.resume_queued().await;
+    tokio::time::timeout(Duration::from_secs(10), h.state.wait_for_runs())
+        .await
+        .unwrap();
+    let body = h.finished("queued", "acme").await;
+    assert_eq!(body["status"], "completed", "{body}");
+    assert_eq!(
+        sent(&calls, "authorization").as_deref(),
+        Some("Bearer first-token")
+    );
+    let meta = store.get_run("queued").await.unwrap().unwrap();
+    assert!(meta.token.is_none());
 }
 
 #[tokio::test]

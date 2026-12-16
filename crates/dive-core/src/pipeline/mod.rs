@@ -201,6 +201,12 @@ pub fn is_control_step(name: &str) -> bool {
 /// bounds legitimate-but-deep chains).
 pub const MAX_PLAN_DEPTH: usize = 8;
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Restored {
+    pub results: Map<String, Value>,
+    pub branch_steps: usize,
+}
+
 /// How an explicit plan finishes.
 #[derive(Debug, Clone, Default)]
 pub enum Finish {
@@ -432,10 +438,23 @@ impl Pipeline {
         input: Option<Value>,
         pack: Option<&crate::packs::PackSource>,
     ) -> Result<PipelineOutcome, PipelineError> {
+        self.run_explicit_from(query, plan, finish, input, pack, Restored::default())
+            .await
+    }
+
+    pub async fn run_explicit_from(
+        &self,
+        query: &str,
+        plan: Plan,
+        finish: Finish,
+        input: Option<Value>,
+        pack: Option<&crate::packs::PackSource>,
+        restored: Restored,
+    ) -> Result<PipelineOutcome, PipelineError> {
         let mut scoped = self.clone();
         scoped.origin = crate::packs::Origin::of(pack);
         scoped
-            .execute_explicit(query, plan, finish, input, pack)
+            .execute_explicit(query, plan, finish, input, pack, restored)
             .await
     }
 
@@ -446,6 +465,7 @@ impl Pipeline {
         finish: Finish,
         input: Option<Value>,
         pack: Option<&crate::packs::PackSource>,
+        restored: Restored,
     ) -> Result<PipelineOutcome, PipelineError> {
         let mut state = RunState {
             query: query.to_string(),
@@ -463,6 +483,8 @@ impl Pipeline {
                 .results
                 .insert(crate::packs::PACK_ROOT.to_string(), pack.template_root());
         }
+        state.results.extend(restored.results);
+        state.branch_steps_executed = restored.branch_steps;
 
         let mut problems =
             authoring::validate_steps_in(&state.plan, &crate::packs::template_roots(pack));
@@ -906,6 +928,14 @@ impl Pipeline {
 
     // ── Execution ────────────────────────────────────────────────────────
 
+    fn commit(&self, state: &mut RunState, step: &str, result: Value) {
+        if self.call_stack.is_empty() && self.agent_depth == 0 {
+            self.events
+                .step_committed(step, &result, state.branch_steps_executed);
+        }
+        state.results.insert(step.to_string(), result);
+    }
+
     async fn execute_all(&self, state: &mut RunState) -> ExecutionEnd {
         while let Some(step) = state.next_pending_step().cloned() {
             // Control steps defer rendering: only their gate/list renders
@@ -965,7 +995,7 @@ impl Pipeline {
             if let Some(run) = control {
                 match run {
                     Ok(result) => {
-                        state.results.insert(step.id.clone(), result);
+                        self.commit(state, &step.id, result);
                         continue;
                     }
                     Err(end) => return end,
@@ -1026,7 +1056,7 @@ impl Pipeline {
                             false,
                             started.elapsed(),
                         );
-                        state.results.insert(step.id.clone(), result);
+                        self.commit(state, &step.id, result);
                         state.push_bus(&step.id, BusKind::Info, "gate passed");
                         continue;
                     }
@@ -1082,7 +1112,7 @@ impl Pipeline {
                         },
                         None => result,
                     };
-                    state.results.insert(step.id.clone(), result);
+                    self.commit(state, &step.id, result);
                     state.push_bus(&step.id, BusKind::Info, "ok");
                 }
                 Err(DispatchError::Aborted { error }) => {

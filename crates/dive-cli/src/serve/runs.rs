@@ -116,7 +116,7 @@ pub async fn cancel(
 ) -> Result<(StatusCode, Json<RunBody>), ServeError> {
     caller.claims.require("runs:cancel")?;
     let meta = owned_run(&state, &caller.claims, &run).await?;
-    if meta.status != RunStatus::Running {
+    if !matches!(meta.status, RunStatus::Running | RunStatus::Queued) {
         return Ok((StatusCode::ACCEPTED, body(&state, &meta).await?));
     }
     state.store.request_cancel(&run, &caller.claims.sub).await?;

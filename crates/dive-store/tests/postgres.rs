@@ -25,6 +25,8 @@ fn start(run: &str, session: &str, holder: &str, kind: SessionKind) -> StartRun 
         kind,
         holder: holder.to_string(),
         token_expires_at: None,
+        resumable: false,
+        token: None,
         started: RunStarted {
             input: json!({}),
             identity: ada(),

@@ -56,8 +56,8 @@ pub struct EntryUsage {
     pub cache_read_input_tokens: u64,
 }
 
-fn is_zero(count: &u64) -> bool {
-    *count == 0
+fn is_zero<T: Default + PartialEq>(count: &T) -> bool {
+    *count == T::default()
 }
 
 impl From<&EntryUsage> for dive_config::TokenCounts {
@@ -177,6 +177,18 @@ pub enum EntryBody {
     RunResumed {
         generation: u64,
     },
+    RunRequeued {
+        reason: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        lost: bool,
+    },
+    Checkpoint {
+        step: String,
+        #[serde(default)]
+        result: Value,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        branch_steps: usize,
+    },
     CancelRequested {
         by: String,
     },
@@ -193,6 +205,26 @@ impl EntryBody {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SealedToken(String);
+
+impl SealedToken {
+    pub fn new(token: impl Into<String>) -> Self {
+        Self(token.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SealedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SealedToken(redacted)")
+    }
 }
 
 pub const RUN_AUTHOR: &str = "run";
@@ -292,6 +324,8 @@ pub enum RunStatus {
     Failed,
     Cancelled,
     Interrupted,
+    Queued,
+    Suspended,
 }
 
 impl RunStatus {
@@ -302,6 +336,8 @@ impl RunStatus {
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
             Self::Interrupted => "interrupted",
+            Self::Queued => "queued",
+            Self::Suspended => "suspended",
         }
     }
 }
@@ -407,6 +443,12 @@ pub struct RunMeta {
     pub started_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub resumable: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lost: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<SealedToken>,
 }
 
 #[derive(Debug, Clone)]
@@ -485,6 +527,8 @@ pub struct StartRun {
     pub holder: String,
     pub token_expires_at: Option<i64>,
     pub started: RunStarted,
+    pub resumable: bool,
+    pub token: Option<SealedToken>,
 }
 
 impl StartRun {
@@ -507,6 +551,9 @@ impl StartRun {
             token_expires_at: self.token_expires_at,
             started_at: now,
             ended_at: None,
+            resumable: self.resumable,
+            lost: 0,
+            token: self.token.clone().filter(|_| self.resumable),
         }
     }
 
@@ -553,6 +600,12 @@ pub enum CancelOutcome {
     Signalled,
     Ended,
     NotRunning,
+}
+
+#[derive(Debug, Clone)]
+pub struct Claimed {
+    pub lease: Lease,
+    pub run: RunMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -650,6 +703,14 @@ pub const LEASE_SELF_STOP_AFTER: std::time::Duration = std::time::Duration::from
 
 pub const REAPED_ERROR: &str = "the process running this turn stopped renewing its lease";
 
+pub const MAX_LOST: u32 = 3;
+
+pub const LOST_REASON: &str = "the process running it stopped renewing its lease";
+
+pub fn lost_too_often() -> String {
+    format!("the run lost the process running it {} times", MAX_LOST + 1)
+}
+
 pub fn lease_expiry(now: i64) -> i64 {
     now.saturating_add(LEASE_EXPIRES_AFTER.as_millis() as i64)
 }
@@ -686,6 +747,21 @@ pub fn reaped_ending(kind: SessionKind) -> RunEnded {
 
 pub fn ended_entry(run: &str, seq: u64, now: i64, ended: RunEnded) -> Entry {
     NewEntry::new(RUN_AUTHOR, EntryBody::RunEnded(ended)).into_entry(seq, run, now)
+}
+
+pub fn requeued_entry(run: &str, seq: u64, now: i64, reason: &str, lost: bool) -> Entry {
+    NewEntry::new(
+        RUN_AUTHOR,
+        EntryBody::RunRequeued {
+            reason: reason.to_string(),
+            lost,
+        },
+    )
+    .into_entry(seq, run, now)
+}
+
+pub fn resumed_entry(run: &str, seq: u64, now: i64, generation: u64) -> Entry {
+    NewEntry::new(RUN_AUTHOR, EntryBody::RunResumed { generation }).into_entry(seq, run, now)
 }
 
 pub fn cancel_entry(run: &str, seq: u64, now: i64, by: &str) -> Entry {
@@ -815,6 +891,13 @@ pub trait Store: Send + Sync {
     async fn end_run(&self, lease: &Lease, ended: RunEnded) -> Result<(), FenceError>;
     async fn request_cancel(&self, run: &str, by: &str) -> Result<CancelOutcome, StoreError>;
     async fn reap_expired(&self, limit: usize) -> Result<Vec<Reaped>, StoreError>;
+    async fn requeue(&self, lease: &Lease, reason: &str) -> Result<(), FenceError>;
+    async fn claim_queued(
+        &self,
+        holder: &str,
+        limit: usize,
+        skip_tenants: &[String],
+    ) -> Result<Vec<Claimed>, StoreError>;
 
     async fn get_run(&self, id: &str) -> Result<Option<RunMeta>, StoreError>;
     async fn load_entries(

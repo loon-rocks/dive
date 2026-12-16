@@ -30,6 +30,8 @@ pub async fn begin(
         kind: SessionKind::Plan,
         holder: crate::writer::holder().to_string(),
         token_expires_at: None,
+        resumable: false,
+        token: None,
         started: RunStarted {
             input: input.clone(),
             identity: run.identity.clone(),

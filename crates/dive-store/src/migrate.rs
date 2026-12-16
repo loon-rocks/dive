@@ -406,6 +406,9 @@ fn synthetic_runs(
             token_expires_at: None,
             started_at: first.at,
             ended_at: Some(last.at),
+            resumable: false,
+            lost: 0,
+            token: None,
         });
     }
     (log.entries, runs)

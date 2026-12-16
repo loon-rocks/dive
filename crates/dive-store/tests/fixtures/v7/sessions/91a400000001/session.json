@@ -1,0 +1,17 @@
+{
+  "version": 5,
+  "id": "91a400000001",
+  "kind": "plan",
+  "title": "Triage",
+  "tenant": "acme",
+  "owner": "ada@example.com",
+  "deployment": "app",
+  "environment": "production",
+  "agent": "triage",
+  "active_agent": "triage",
+  "plan": "triage",
+  "lease_generation": 1,
+  "message_count": 0,
+  "created_at": 1767312000000,
+  "updated_at": 1767312004000
+}

@@ -31,6 +31,8 @@ async fn session_with(store: &FileStore, texts: &[&str]) -> String {
             kind: SessionKind::Chat,
             holder: "test".into(),
             token_expires_at: None,
+            resumable: false,
+            token: None,
             started: RunStarted {
                 input: json!(null),
                 identity: ada(),

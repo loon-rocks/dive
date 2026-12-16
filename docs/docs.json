@@ -433,7 +433,7 @@
     "plan_file_version": "3",
     "tool_file_version": "5",
     "agent_file_version": "2",
-    "data_directory_version": "6",
+    "data_directory_version": "7",
     "pack_file_version": "2",
     "pack_lock_version": "1"
   }

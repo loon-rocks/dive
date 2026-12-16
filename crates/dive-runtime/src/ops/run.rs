@@ -3,11 +3,11 @@ use crate::runtime::{PipelineHooks, Runtime};
 use crate::writer::RunWriter;
 use dive_core::packs::Origin;
 use dive_core::pipeline::doc::{apply_schema_defaults, validate_input, PlanDoc};
-use dive_core::pipeline::{catalog, ExitStatus, PipelineError, PipelineOutcome};
+use dive_core::pipeline::{catalog, ExitStatus, PipelineError, PipelineOutcome, Restored};
 use dive_core::run::{Identity, Run, RunId, RunToken};
 use dive_core::store::{
-    Entry, EntryBody, EntryHook, NewEntry, NewSession, RunEnded, RunMeta, RunStarted, RunStatus,
-    SessionKind, StartError, StartRun, StoreError, RUN_AUTHOR,
+    Claimed, Entry, EntryBody, EntryHook, NewEntry, NewSession, RunEnded, RunMeta, RunStarted,
+    RunStatus, SealedToken, SessionKind, StartError, StartRun, StoreError, RUN_AUTHOR,
 };
 use dive_core::usage::UsageReport;
 use dive_core::{EventSink, Store, TeeSink};
@@ -22,6 +22,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub const FOLLOW_POLL: Duration = Duration::from_millis(250);
+
+pub const SHUTDOWN_REASON: &str = "the process running it shut down";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PlanInfo {
@@ -89,6 +91,7 @@ pub struct StartPlan {
     pub run_id: String,
     pub identity: Identity,
     pub token: Option<RunToken>,
+    pub resumable: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -220,6 +223,7 @@ pub async fn start_plan(
         run_id,
         identity,
         token,
+        resumable,
     } = request;
     let runtime = &runtime
         .for_tenant(&identity.tenant, &identity.user)
@@ -229,16 +233,80 @@ pub async fn start_plan(
     if let Some(existing) = store.get_run(&run_id).await? {
         return Err(duplicate(existing, &identity.tenant));
     }
-    let steps = Arc::new(StepEntries::default());
+    let steps = Arc::new(StepEntries::new(resumable));
     let events: Arc<dyn EventSink> = Arc::new(TeeSink::new(vec![steps.clone(), events]));
+    let sealed = token.as_ref().map(|token| SealedToken::new(token.expose()));
     let mut run = Run::new(identity, events.clone()).with_id(RunId::from(run_id.as_str()));
     if let Some(token) = token {
         run = run.with_token(token);
     }
     let run = Arc::new(run);
     let pin = runtime.tenant().map(|tenant| tenant.pin());
-    let writer = begin(store, &run, &doc, &input, title.as_deref(), &control, pin).await?;
+    let writer = begin(
+        store,
+        &run,
+        &doc,
+        &input,
+        Beginning {
+            title: title.as_deref(),
+            control: &control,
+            catalog: pin,
+            resumable,
+            token: sealed,
+        },
+    )
+    .await?;
     steps.attach(writer.hook());
+    let session_id = writer.session().to_string();
+    let execution = execute(
+        runtime,
+        store,
+        Execute {
+            run,
+            events,
+            doc,
+            input,
+            restored: Restored::default(),
+            writer,
+            control,
+            resumable,
+        },
+    )
+    .await
+    .map_err(StartFailure::Internal)?;
+    Ok(StartedRun {
+        run_id,
+        session_id,
+        execution,
+    })
+}
+
+struct Execute {
+    run: Arc<Run>,
+    events: Arc<dyn EventSink>,
+    doc: PlanDoc,
+    input: Value,
+    restored: Restored,
+    writer: RunWriter,
+    control: RunControl,
+    resumable: bool,
+}
+
+async fn execute(
+    runtime: &Runtime,
+    store: &Arc<dyn Store>,
+    work: Execute,
+) -> anyhow::Result<Execution> {
+    let Execute {
+        run,
+        events,
+        doc,
+        input,
+        restored,
+        writer,
+        control,
+        resumable,
+    } = work;
     let pipeline = match runtime
         .pipeline_with(
             store,
@@ -257,18 +325,18 @@ pub async fn start_plan(
             if let Err(fence) = writer.finish(RunEnded::failed(&message)).await {
                 tracing::warn!(error = %fence, "couldn't close the plan run");
             }
-            return Err(StartFailure::Internal(error));
+            return Err(error);
         }
     };
-    let session_id = writer.session().to_string();
-    let execution = Box::pin(async move {
+    Ok(Box::pin(async move {
         let query = format!("Run the '{}' plan", doc.name);
-        let work = run.scope(pipeline.run_explicit_in(
+        let work = run.scope(pipeline.run_explicit_from(
             &query,
             doc.steps.clone(),
             doc.finish.clone(),
             Some(input),
             doc.pack.as_ref(),
+            restored,
         ));
         let result = tokio::select! {
             result = control.cancel.run(work) => result.ok(),
@@ -281,18 +349,159 @@ pub async fn start_plan(
                 cancelled = true;
             }
         }
+        let stopped = matches!(result, None | Some(Err(PipelineError::Aborted { .. })));
+        if resumable && stopped && !cancelled && control.interrupted() {
+            return match writer.requeue(SHUTDOWN_REASON).await {
+                Ok(()) => RunStatus::Queued,
+                Err(error) => {
+                    tracing::warn!(error = %error, run = %run.id, "couldn't put the plan run back in the queue");
+                    RunStatus::Interrupted
+                }
+            };
+        }
         let ended = ending(result, &run.usage(), cancelled || !control.interrupted());
         let status = ended.status;
         if let Err(error) = writer.finish(ended).await {
             tracing::warn!(error = %error, run = %run.id, "couldn't close the plan run");
         }
         status
-    });
-    Ok(StartedRun {
-        run_id,
-        session_id,
-        execution,
-    })
+    }))
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ResumeFailure {
+    #[error("run {0} has no run_started entry to resume from")]
+    NoStart(String),
+    #[error("the plan this run started with can't be loaded: {0}")]
+    Snapshot(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
+
+pub struct Saved {
+    pub started: RunStarted,
+    pub restored: Restored,
+}
+
+pub fn saved(run: &RunMeta, entries: &[Entry]) -> Option<Saved> {
+    let mut started = None;
+    let mut restored = Restored::default();
+    for entry in entries.iter().filter(|entry| entry.run_id == run.id) {
+        match &entry.body {
+            EntryBody::RunStarted(first) => started = Some(first.clone()),
+            EntryBody::Checkpoint {
+                step,
+                result,
+                branch_steps,
+            } => {
+                restored.results.insert(step.clone(), result.clone());
+                restored.branch_steps = *branch_steps;
+            }
+            _ => {}
+        }
+    }
+    started.map(|started| Saved { started, restored })
+}
+
+pub async fn resume_plan(
+    runtime: &Arc<Runtime>,
+    store: &Arc<dyn Store>,
+    claimed: Claimed,
+    control: RunControl,
+    events: Arc<dyn EventSink>,
+) -> Result<StartedRun, ResumeFailure> {
+    let Claimed { lease, run: meta } = claimed;
+    let writer = RunWriter::resume(Arc::clone(store), lease, Some(control.cancel.clone()));
+    match prepare(runtime, store, &meta, writer, control, events).await {
+        Ok(execution) => Ok(StartedRun {
+            run_id: meta.id,
+            session_id: meta.session,
+            execution,
+        }),
+        Err((Some(writer), failure)) => {
+            if let Err(error) = writer.finish(RunEnded::failed(&failure.to_string())).await {
+                tracing::warn!(error = %error, run = %meta.id, "couldn't close a run that can't resume");
+            }
+            Err(failure)
+        }
+        Err((None, failure)) => Err(failure),
+    }
+}
+
+type Unprepared = (Option<RunWriter>, ResumeFailure);
+
+async fn prepare(
+    runtime: &Arc<Runtime>,
+    store: &Arc<dyn Store>,
+    meta: &RunMeta,
+    writer: RunWriter,
+    control: RunControl,
+    events: Arc<dyn EventSink>,
+) -> Result<Execution, Unprepared> {
+    let entries = match store
+        .load_entries(&meta.session, Some(meta.first_seq.saturating_sub(1)))
+        .await
+    {
+        Ok(entries) => entries,
+        Err(error) => return Err((Some(writer), error.into())),
+    };
+    let Some(Saved { started, restored }) = saved(meta, &entries) else {
+        return Err((Some(writer), ResumeFailure::NoStart(meta.id.clone())));
+    };
+    let snapshot = started.plan.clone().unwrap_or(Value::Null);
+    let mut doc: PlanDoc = match serde_json::from_value(snapshot) {
+        Ok(doc) => doc,
+        Err(error) => {
+            return Err((Some(writer), ResumeFailure::Snapshot(error.to_string())));
+        }
+    };
+    let identity = started.identity.clone();
+    let runtime = match runtime.for_tenant(&identity.tenant, &identity.user).await {
+        Ok(runtime) => runtime,
+        Err(error) => return Err((Some(writer), error.into())),
+    };
+    if let Some(deployed) = runtime
+        .plan_docs()
+        .docs
+        .into_iter()
+        .find(|deployed| deployed.identifier == doc.identifier)
+    {
+        doc.pack = deployed.pack;
+        doc.path = deployed.path;
+    }
+    let steps = Arc::new(StepEntries::new(true));
+    steps.attach(writer.hook());
+    let events: Arc<dyn EventSink> = Arc::new(TeeSink::new(vec![steps, events]));
+    let mut run = Run::new(identity, events.clone()).with_id(RunId::from(meta.id.as_str()));
+    if let Some(token) = &meta.token {
+        run = run.with_token(RunToken::new(token.expose()));
+    }
+    execute(
+        &runtime,
+        store,
+        Execute {
+            run: Arc::new(run),
+            events,
+            doc,
+            input: started.input,
+            restored,
+            writer,
+            control,
+            resumable: true,
+        },
+    )
+    .await
+    .map_err(|error| (None, ResumeFailure::Internal(error)))
+}
+
+struct Beginning<'a> {
+    title: Option<&'a str>,
+    control: &'a RunControl,
+    catalog: Option<dive_core::store::CatalogPin>,
+    resumable: bool,
+    token: Option<SealedToken>,
 }
 
 async fn begin(
@@ -300,10 +509,15 @@ async fn begin(
     run: &Run,
     doc: &PlanDoc,
     input: &Value,
-    title: Option<&str>,
-    control: &RunControl,
-    catalog: Option<dive_core::store::CatalogPin>,
+    beginning: Beginning<'_>,
 ) -> Result<RunWriter, StartFailure> {
+    let Beginning {
+        title,
+        control,
+        catalog,
+        resumable,
+        token,
+    } = beginning;
     let title = title
         .map(str::trim)
         .filter(|title| !title.is_empty())
@@ -325,6 +539,8 @@ async fn begin(
             synthetic: false,
             catalog,
         },
+        resumable,
+        token,
     };
     match RunWriter::start(Arc::clone(store), start, Some(control.cancel.clone())).await {
         Ok(writer) => Ok(writer),
@@ -384,9 +600,17 @@ pub fn ending(
 #[derive(Default)]
 struct StepEntries {
     hook: OnceLock<EntryHook>,
+    checkpoints: bool,
 }
 
 impl StepEntries {
+    fn new(checkpoints: bool) -> Self {
+        Self {
+            hook: OnceLock::new(),
+            checkpoints,
+        }
+    }
+
     fn attach(&self, hook: EntryHook) {
         let _ = self.hook.set(hook);
     }
@@ -431,6 +655,22 @@ impl EventSink for StepEntries {
                 is_error,
             },
         );
+    }
+
+    fn step_committed(&self, step: &str, result: &Value, branch_steps: usize) {
+        if !self.checkpoints {
+            return;
+        }
+        if let Some(hook) = self.hook.get() {
+            hook(NewEntry::new(
+                RUN_AUTHOR,
+                EntryBody::Checkpoint {
+                    step: step.to_string(),
+                    result: result.clone(),
+                    branch_steps,
+                },
+            ));
+        }
     }
 }
 
@@ -586,14 +826,19 @@ mod tests {
         let doc: PlanDoc =
             serde_yaml::from_str("identifier: digest\nname: Digest\ndescription: d\nsteps: []\n")
                 .unwrap();
+        let control = RunControl::new();
         let writer = begin(
             store,
             &run,
             &doc,
             &serde_json::json!({"day": 1}),
-            Some("Digest for Monday"),
-            &RunControl::new(),
-            None,
+            Beginning {
+                title: Some("Digest for Monday"),
+                control: &control,
+                catalog: None,
+                resumable: false,
+                token: None,
+            },
         )
         .await
         .unwrap();

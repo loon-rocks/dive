@@ -25,9 +25,9 @@ use crate::layout::{encode_name, read_session, write_atomic, Layout};
 use crate::session::Clock;
 use dive_core::run::Identity;
 use dive_core::store::{
-    Attachment, CancelOutcome, Entry, FenceError, Lease, NewSession, Page, Reaped, Renewal,
-    RunEnded, RunMeta, SessionFilter, SessionMeta, SessionPage, Span, StartError, StartRun, Store,
-    StoreError, ToolShape,
+    Attachment, CancelOutcome, Claimed, Entry, FenceError, Lease, NewSession, Page, Reaped,
+    Renewal, RunEnded, RunMeta, SessionFilter, SessionMeta, SessionPage, Span, StartError,
+    StartRun, Store, StoreError, ToolShape,
 };
 use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub const STORE_FORMAT: u32 = 6;
+pub const STORE_FORMAT: u32 = 7;
 
 pub const STORE_FORMAT_OLDEST: u32 = 1;
 
@@ -208,7 +208,7 @@ fn migrate(root: &Path, identity: &Identity) -> Result<(), StoreError> {
             2 => {}
             3 => move_files_v3(root)?,
             4 => crate::migrate::sessions_v4(root, identity)?,
-            5 => {}
+            5 | 6 => {}
             other => {
                 return Err(StoreError(format!(
                     "no migration from store version {other}"
@@ -352,6 +352,25 @@ impl Store for FileStore {
 
     async fn reap_expired(&self, limit: usize) -> Result<Vec<Reaped>, StoreError> {
         self.on_layout(move |layout, now| layout.reap_expired(limit, now))
+            .await
+    }
+
+    async fn requeue(&self, lease: &Lease, reason: &str) -> Result<(), FenceError> {
+        let lease = lease.clone();
+        let reason = reason.to_string();
+        self.fenced(move |layout, now| layout.requeue(&lease, &reason, now))
+            .await
+    }
+
+    async fn claim_queued(
+        &self,
+        holder: &str,
+        limit: usize,
+        skip_tenants: &[String],
+    ) -> Result<Vec<Claimed>, StoreError> {
+        let holder = holder.to_string();
+        let skip = skip_tenants.to_vec();
+        self.on_layout(move |layout, now| layout.claim_queued(&holder, limit, &skip, now))
             .await
     }
 

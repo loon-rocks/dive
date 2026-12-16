@@ -1,0 +1,16 @@
+{
+  "version": 5,
+  "id": "4c7a1d2e-9b3f-4e60-8a15-2f6d0c9e7b31",
+  "session": "9e5000000001",
+  "kind": "plan",
+  "status": "queued",
+  "first_seq": 1,
+  "tenant": "acme",
+  "owner": "ada@example.com",
+  "deployment": "app",
+  "environment": "production",
+  "started_at": 1767312000000,
+  "resumable": true,
+  "lost": 1,
+  "token": "eyJhbGciOiJFZERTQSJ9.e30.c2lnbmF0dXJl"
+}

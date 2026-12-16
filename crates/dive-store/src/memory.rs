@@ -3,8 +3,8 @@
 
 use crate::session::{self as ops, Clock};
 use dive_core::store::{
-    check_batch, Attachment, CancelOutcome, Entry, FenceError, Lease, NewSession, Page, Reaped,
-    Renewal, RunEnded, RunMeta, SessionFilter, SessionMeta, SessionPage, Span, StartError,
+    check_batch, Attachment, CancelOutcome, Claimed, Entry, FenceError, Lease, NewSession, Page,
+    Reaped, Renewal, RunEnded, RunMeta, SessionFilter, SessionMeta, SessionPage, Span, StartError,
     StartRun, Store, StoreError, ToolShape,
 };
 use serde_json::Value;
@@ -261,6 +261,60 @@ impl Store for MemoryStore {
             }
         }
         Ok(reaped)
+    }
+
+    async fn requeue(&self, lease: &Lease, reason: &str) -> Result<(), FenceError> {
+        let now = self.now();
+        let mut inner = self.lock();
+        let (held, run) = inner.held(lease)?;
+        let last = held.last_seq();
+        let entry = ops::requeue(&mut held.meta, run, last, reason, false, now);
+        held.entries.push(entry);
+        Ok(())
+    }
+
+    async fn claim_queued(
+        &self,
+        holder: &str,
+        limit: usize,
+        skip_tenants: &[String],
+    ) -> Result<Vec<Claimed>, StoreError> {
+        let now = self.now();
+        let mut inner = self.lock();
+        let Inner { sessions, runs, .. } = &mut *inner;
+        let mut waiting: Vec<&mut Held> = sessions
+            .values_mut()
+            .filter(|held| !skip_tenants.contains(&held.meta.tenant))
+            .filter(|held| {
+                held.meta
+                    .active_run
+                    .as_ref()
+                    .and_then(|id| runs.get(id))
+                    .is_some_and(|run| ops::queued(&held.meta, run))
+            })
+            .collect();
+        waiting
+            .sort_by(|a, b| (a.meta.updated_at, &a.meta.id).cmp(&(b.meta.updated_at, &b.meta.id)));
+        let mut claimed = Vec::new();
+        for held in waiting.into_iter().take(limit) {
+            let Some(run) = held
+                .meta
+                .active_run
+                .as_ref()
+                .and_then(|id| runs.get_mut(id))
+            else {
+                continue;
+            };
+            let last = held.last_seq();
+            if let Some((entry, lease)) = ops::resume(&mut held.meta, run, last, holder, now) {
+                held.entries.push(entry);
+                claimed.push(Claimed {
+                    lease,
+                    run: run.clone(),
+                });
+            }
+        }
+        Ok(claimed)
     }
 
     async fn get_run(&self, id: &str) -> Result<Option<RunMeta>, StoreError> {

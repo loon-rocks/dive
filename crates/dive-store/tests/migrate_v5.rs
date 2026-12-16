@@ -111,7 +111,7 @@ fn migrating_leaves_the_version_4_threads_untouched() {
 }
 
 #[tokio::test]
-async fn a_frozen_version_5_data_directory_migrates_to_6_changing_only_its_marker() {
+async fn a_frozen_version_5_data_directory_migrates_changing_only_its_marker() {
     let dir = copy_fixture("v5");
     FileStore::open_as(dir.path(), &ada()).unwrap();
     assert_eq!(marker_format(dir.path()).unwrap(), Some(STORE_FORMAT));
@@ -131,9 +131,11 @@ async fn a_frozen_version_5_data_directory_migrates_to_6_changing_only_its_marke
 }
 
 #[tokio::test]
-async fn a_frozen_version_6_data_directory_opens_as_is_with_its_catalog_pin() {
+async fn a_frozen_version_6_data_directory_migrates_changing_only_its_marker_and_keeps_its_catalog_pin(
+) {
     let dir = copy_fixture("v6");
     let store = FileStore::open_as(dir.path(), &ada()).unwrap();
+    assert_eq!(marker_format(dir.path()).unwrap(), Some(STORE_FORMAT));
     let entries = store.load_entries("91a400000001", None).await.unwrap();
     let EntryBody::RunStarted(started) = &entries[0].body else {
         panic!("{:?}", entries[0].body);
@@ -142,6 +144,43 @@ async fn a_frozen_version_6_data_directory_opens_as_is_with_its_catalog_pin() {
     assert_eq!(pin.revision, 7);
     assert_eq!(pin.skipped.len(), 1);
     let expected = fixture_dir("v6");
+    assert_eq!(data_files(dir.path()), data_files(&expected));
+    for file in data_files(&expected)
+        .into_iter()
+        .filter(|file| file != Path::new("FORMAT"))
+    {
+        assert_eq!(
+            std::fs::read(dir.path().join(&file)).unwrap(),
+            std::fs::read(expected.join(&file)).unwrap(),
+            "{}",
+            file.display()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_frozen_version_7_data_directory_opens_as_is_with_a_queued_run_and_its_checkpoint() {
+    let dir = copy_fixture("v7");
+    let store = FileStore::open_as(dir.path(), &ada()).unwrap();
+    let run = store
+        .get_run("4c7a1d2e-9b3f-4e60-8a15-2f6d0c9e7b31")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.status, RunStatus::Queued);
+    assert!(run.resumable);
+    assert_eq!(run.lost, 1);
+    assert!(run.token.is_some());
+    let entries = store.load_entries("9e5000000001", None).await.unwrap();
+    assert!(matches!(
+        &entries[3].body,
+        EntryBody::Checkpoint { step, .. } if step == "E0"
+    ));
+    assert!(matches!(
+        &entries[4].body,
+        EntryBody::RunRequeued { lost: true, .. }
+    ));
+    let expected = fixture_dir("v7");
     assert_eq!(data_files(dir.path()), data_files(&expected));
     for file in data_files(&expected) {
         assert_eq!(

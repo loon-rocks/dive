@@ -227,6 +227,8 @@ pub(crate) mod tests {
                 kind: SessionKind::Chat,
                 holder: "test".into(),
                 token_expires_at: None,
+                resumable: false,
+                token: None,
                 started: RunStarted {
                     input: json!(null),
                     identity: identity(),

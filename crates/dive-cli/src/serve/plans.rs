@@ -7,6 +7,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use dive_core::run::RunToken;
+use dive_core::store::Claimed;
 use dive_runtime::ops::run::{self, PlanInfo, RunControl, StartFailure, StartPlan};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -189,6 +190,7 @@ pub async fn start(
         run_id,
         identity,
         token: Some(RunToken::new(caller.token)),
+        resumable: true,
     };
     let starting = Arc::clone(&state);
     let started = tokio::spawn(async move { launch(starting, request, slot).await })
@@ -252,10 +254,22 @@ async fn launch(
         Arc::new(DeltaSink::new(deltas.clone())),
     )
     .await?;
+    let ids = (started.run_id.clone(), started.session_id.clone());
+    run_in_background(&state, started, control, deltas, slot);
+    Ok(ids)
+}
+
+fn run_in_background(
+    state: &Arc<AppState>,
+    started: run::StartedRun,
+    control: RunControl,
+    deltas: tokio::sync::broadcast::Sender<super::Delta>,
+    slot: super::limits::Slot,
+) {
     state.track(&started.run_id, control, deltas);
     let forget = Forget {
-        state: Arc::clone(&state),
-        run: started.run_id.clone(),
+        state: Arc::clone(state),
+        run: started.run_id,
     };
     let execution = started.execution;
     state.spawn(async move {
@@ -264,5 +278,27 @@ async fn launch(
         drop(forget);
         drop(slot);
     });
-    Ok((started.run_id, started.session_id))
+}
+
+pub async fn resume(state: Arc<AppState>, claimed: Claimed, slot: super::limits::Slot) {
+    let control = RunControl::new();
+    let deltas = super::delta_channel();
+    let run_id = claimed.run.id.clone();
+    match run::resume_plan(
+        &state.runtime,
+        &state.store,
+        claimed,
+        control.clone(),
+        Arc::new(DeltaSink::new(deltas.clone())),
+    )
+    .await
+    {
+        Ok(started) => {
+            tracing::info!(run = %run_id, "resumed a queued run");
+            run_in_background(&state, started, control, deltas, slot);
+        }
+        Err(error) => {
+            tracing::warn!(run = %run_id, error = %error, "couldn't resume a queued run");
+        }
+    }
 }

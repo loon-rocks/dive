@@ -31,6 +31,8 @@ const DEV_DEPLOYMENT: &str = "serve";
 const DEV_ENVIRONMENT: &str = "development";
 const DELTA_BUFFER: usize = 256;
 const REAP_BATCH: usize = 100;
+const RESUME_BATCH: usize = 16;
+pub const RESUME_EVERY: Duration = Duration::from_secs(2);
 
 pub struct ServeArgs {
     pub listen: Option<String>,
@@ -160,6 +162,46 @@ impl AppState {
                 return;
             }
             while tasks.join_next().await.is_some() {}
+        }
+    }
+
+    pub async fn resume_queued(self: &Arc<Self>) {
+        if self.draining() {
+            return;
+        }
+        let free = self.limits.free().min(RESUME_BATCH);
+        if free == 0 {
+            return;
+        }
+        let claimed = match self
+            .store
+            .claim_queued(
+                dive_runtime::writer::holder(),
+                free,
+                &self.limits.full_tenants(),
+            )
+            .await
+        {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                tracing::warn!(error = %error, "couldn't claim queued runs");
+                return;
+            }
+        };
+        for claim in claimed {
+            match self.limits.acquire(&claim.run.tenant) {
+                Ok(slot) => plans::resume(Arc::clone(self), claim, slot).await,
+                Err(error) => {
+                    let writer = dive_runtime::writer::RunWriter::resume(
+                        Arc::clone(&self.store),
+                        claim.lease,
+                        None,
+                    );
+                    if let Err(fence) = writer.requeue(&error.to_string()).await {
+                        tracing::warn!(run = %claim.run.id, error = %fence, "couldn't put a run back in the queue");
+                    }
+                }
+            }
         }
     }
 

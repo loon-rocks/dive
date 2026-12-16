@@ -1,8 +1,8 @@
 use crate::session::{self as ops, Clock};
 use dive_core::store::{
-    check_batch, messages_in, Attachment, CancelOutcome, Entry, FenceError, Lease, NewSession,
-    Page, Reaped, Renewal, RunEnded, RunMeta, SessionFilter, SessionMeta, SessionPage, Span,
-    StartError, StartRun, Store, StoreError, ToolShape,
+    check_batch, messages_in, Attachment, CancelOutcome, Claimed, Entry, FenceError, Lease,
+    NewSession, Page, Reaped, Renewal, RunEnded, RunMeta, SessionFilter, SessionMeta, SessionPage,
+    Span, StartError, StartRun, Store, StoreError, ToolShape,
 };
 use serde_json::Value;
 use sqlx::migrate::Migrator;
@@ -13,7 +13,7 @@ use tokio::sync::OnceCell;
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
-pub const POSTGRES_SCHEMA: i64 = 2;
+pub const POSTGRES_SCHEMA: i64 = 3;
 
 type Tx = Transaction<'static, Postgres>;
 
@@ -596,6 +596,54 @@ impl Store for PgStore {
         }
         commit(tx).await?;
         Ok(reaped)
+    }
+
+    async fn requeue(&self, lease: &Lease, reason: &str) -> Result<(), FenceError> {
+        let (mut tx, mut session, mut run, now) = self.leased(lease).await?;
+        let last = last_seq(&mut tx, &lease.session).await?;
+        let entry = ops::requeue(&mut session, &mut run, last, reason, false, now);
+        write_session(&mut tx, &session).await?;
+        write_run(&mut tx, &run).await?;
+        insert_entries(&mut tx, &lease.session, &[entry]).await?;
+        Ok(commit(tx).await?)
+    }
+
+    async fn claim_queued(
+        &self,
+        holder: &str,
+        limit: usize,
+        skip_tenants: &[String],
+    ) -> Result<Vec<Claimed>, StoreError> {
+        let mut tx = self.begin().await?;
+        let now = self.now(&mut tx).await?;
+        let rows = sqlx::query(
+            "select s.meta from runs r join sessions s on s.id = r.session_id and s.active_run = r.id where r.meta->>'status' = 'queued' and s.lease_holder is null and not (s.tenant = any($1)) order by s.updated_at, s.id limit $2 for update of s skip locked",
+        )
+        .bind(skip_tenants)
+        .bind(bound(limit))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        let mut claimed = Vec::new();
+        for row in rows {
+            let mut session: SessionMeta =
+                serde_json::from_value(row.try_get("meta").map_err(db)?).map_err(json)?;
+            let Some(run_id) = session.active_run.clone() else {
+                continue;
+            };
+            let Some(mut run) = run_in(&mut tx, &run_id).await? else {
+                continue;
+            };
+            let last = last_seq(&mut tx, &session.id).await?;
+            if let Some((entry, lease)) = ops::resume(&mut session, &mut run, last, holder, now) {
+                write_session(&mut tx, &session).await?;
+                write_run(&mut tx, &run).await?;
+                insert_entries(&mut tx, &session.id, &[entry]).await?;
+                claimed.push(Claimed { lease, run });
+            }
+        }
+        commit(tx).await?;
+        Ok(claimed)
     }
 
     async fn get_run(&self, id: &str) -> Result<Option<RunMeta>, StoreError> {

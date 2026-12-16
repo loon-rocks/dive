@@ -1,8 +1,8 @@
 use dive_core::run::Identity;
 use dive_core::store::{
-    CancelOutcome, Entry, EntryBody, FenceError, Lease, NewEntry, NewSession, Page, RunEnded,
-    RunStarted, RunStatus, SessionFilter, SessionKind, Span, StartError, StartRun, Store,
-    LEASE_EXPIRES_AFTER,
+    lost_too_often, CancelOutcome, Entry, EntryBody, FenceError, Lease, NewEntry, NewSession, Page,
+    RunEnded, RunStarted, RunStatus, SealedToken, SessionFilter, SessionKind, Span, StartError,
+    StartRun, Store, LEASE_EXPIRES_AFTER, MAX_LOST,
 };
 use dive_llm::types::ChatMessage;
 use dive_store::Clock;
@@ -54,6 +54,8 @@ pub fn start(run: &str, session: &str, holder: &str) -> StartRun {
         kind: SessionKind::Chat,
         holder: holder.to_string(),
         token_expires_at: None,
+        resumable: false,
+        token: None,
         started: RunStarted {
             input: json!("hi"),
             identity: ada(),
@@ -91,6 +93,8 @@ fn kinds(entries: &[Entry]) -> Vec<&'static str> {
             EntryBody::RunEnded(_) => "run_ended",
             EntryBody::Message { .. } => "message",
             EntryBody::CancelRequested { .. } => "cancel_requested",
+            EntryBody::RunRequeued { .. } => "run_requeued",
+            EntryBody::RunResumed { .. } => "run_resumed",
             _ => "other",
         })
         .collect()
@@ -412,6 +416,11 @@ pub async fn the_reaper_fails_chat_runs_and_interrupts_plan_runs_once(h: &Handle
         h.name
     );
     assert_eq!(plan_meta.lease_holder, None, "{}", h.name);
+    assert!(
+        h.one.claim_queued("one", 10, &[]).await.unwrap().is_empty(),
+        "{}",
+        h.name
+    );
     let entries = h.one.load_entries(&chat_id, None).await.unwrap();
     assert_eq!(kinds(&entries), ["run_started", "run_ended"], "{}", h.name);
     assert_eq!(ended(&entries).unwrap().status, RunStatus::Failed);
@@ -435,6 +444,151 @@ pub async fn the_reaper_fails_chat_runs_and_interrupts_plan_runs_once(h: &Handle
         .start_run(start("again", &chat_id, "one"))
         .await
         .unwrap();
+}
+
+fn resumable(run: &str, session: &str, holder: &str) -> StartRun {
+    StartRun {
+        kind: SessionKind::Plan,
+        resumable: true,
+        token: Some(SealedToken::new("run-token")),
+        ..start(run, session, holder)
+    }
+}
+
+async fn plan(store: &dyn Store) -> String {
+    store
+        .create_session(NewSession::plan("p", "digest", &ada()))
+        .await
+        .unwrap()
+        .id
+}
+
+pub async fn a_requeued_run_is_claimed_once_and_its_old_lease_is_fenced(h: &Handles) {
+    let session = plan(h.one.as_ref()).await;
+    let old = h
+        .one
+        .start_run(resumable("r", &session, "one"))
+        .await
+        .unwrap();
+    h.one.requeue(&old, "the process shut down").await.unwrap();
+    let run = h.one.get_run("r").await.unwrap().unwrap();
+    assert_eq!(run.status, RunStatus::Queued, "{}", h.name);
+    assert_eq!(run.lost, 0, "{}", h.name);
+    let meta = h.one.get_session(&session).await.unwrap().unwrap();
+    assert_eq!(meta.active_run.as_deref(), Some("r"), "{}", h.name);
+    assert_eq!(meta.lease_holder, None, "{}", h.name);
+    assert!(matches!(
+        h.one.renew(&old).await,
+        Err(FenceError::LeaseLost)
+    ));
+    let (a, b) = tokio::join!(
+        h.one.claim_queued("one", 5, &[]),
+        h.two.claim_queued("two", 5, &[])
+    );
+    let mut claimed: Vec<_> = a.unwrap().into_iter().chain(b.unwrap()).collect();
+    assert_eq!(claimed.len(), 1, "{}", h.name);
+    let claim = claimed.remove(0);
+    assert_eq!(claim.run.status, RunStatus::Running, "{}", h.name);
+    assert_eq!(
+        claim.run.token.as_ref().map(SealedToken::expose),
+        Some("run-token"),
+        "{}",
+        h.name
+    );
+    assert!(claim.lease.generation > old.generation, "{}", h.name);
+    let mut lease = claim.lease;
+    let message = said(&mut lease, "carry on");
+    h.one.append(&lease, &[message]).await.unwrap();
+    assert!(matches!(
+        h.one.append(&old, &[]).await,
+        Ok(()) | Err(FenceError::LeaseLost)
+    ));
+    assert!(h.two.claim_queued("two", 5, &[]).await.unwrap().is_empty());
+    h.one
+        .end_run(&lease, RunEnded::completed(None))
+        .await
+        .unwrap();
+    let entries = h.one.load_entries(&session, None).await.unwrap();
+    assert_eq!(
+        kinds(&entries),
+        [
+            "run_started",
+            "run_requeued",
+            "run_resumed",
+            "message",
+            "run_ended"
+        ],
+        "{}",
+        h.name
+    );
+    let run = h.one.get_run("r").await.unwrap().unwrap();
+    assert_eq!(run.status, RunStatus::Completed, "{}", h.name);
+    assert!(run.token.is_none(), "{}", h.name);
+}
+
+pub async fn the_reaper_requeues_a_resumable_plan_run_until_it_has_lost_too_often(h: &Handles) {
+    let session = plan(h.one.as_ref()).await;
+    h.one
+        .start_run(resumable("r", &session, "one"))
+        .await
+        .unwrap();
+    for lost in 1..=MAX_LOST {
+        h.time.past_expiry();
+        let reaped = h.two.reap_expired(10).await.unwrap();
+        assert_eq!(reaped.len(), 1, "{}", h.name);
+        assert_eq!(reaped[0].status, RunStatus::Queued, "{}", h.name);
+        assert_eq!(
+            h.one.get_run("r").await.unwrap().unwrap().lost,
+            lost,
+            "{}",
+            h.name
+        );
+        let claimed = h.two.claim_queued("two", 5, &[]).await.unwrap();
+        assert_eq!(claimed.len(), 1, "{}", h.name);
+    }
+    h.time.past_expiry();
+    let reaped = h.two.reap_expired(10).await.unwrap();
+    assert_eq!(reaped[0].status, RunStatus::Failed, "{}", h.name);
+    let entries = h.one.load_entries(&session, None).await.unwrap();
+    assert_eq!(
+        ended(&entries).unwrap().error.as_deref(),
+        Some(lost_too_often().as_str()),
+        "{}",
+        h.name
+    );
+    let meta = h.one.get_session(&session).await.unwrap().unwrap();
+    assert_eq!(meta.active_run, None, "{}", h.name);
+    assert!(h.two.claim_queued("two", 5, &[]).await.unwrap().is_empty());
+}
+
+pub async fn claims_skip_full_tenants_and_a_cancel_ends_a_queued_run(h: &Handles) {
+    let session = plan(h.one.as_ref()).await;
+    let lease = h
+        .one
+        .start_run(resumable("r", &session, "one"))
+        .await
+        .unwrap();
+    h.one
+        .requeue(&lease, "the process shut down")
+        .await
+        .unwrap();
+    assert!(h
+        .two
+        .claim_queued("two", 5, &["local".to_string()])
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        h.two.request_cancel("r", "ada").await.unwrap(),
+        CancelOutcome::Ended,
+        "{}",
+        h.name
+    );
+    let run = h.one.get_run("r").await.unwrap().unwrap();
+    assert_eq!(run.status, RunStatus::Cancelled, "{}", h.name);
+    assert!(h.two.claim_queued("two", 5, &[]).await.unwrap().is_empty());
+    let meta = h.one.get_session(&session).await.unwrap().unwrap();
+    assert_eq!(meta.active_run, None, "{}", h.name);
 }
 
 pub async fn spans_and_attachments_live_on_the_session(h: &Handles) {
