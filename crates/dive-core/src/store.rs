@@ -325,6 +325,7 @@ pub enum RunStatus {
     Cancelled,
     Interrupted,
     Queued,
+    Suspended,
 }
 
 impl RunStatus {
@@ -336,6 +337,7 @@ impl RunStatus {
             Self::Cancelled => "cancelled",
             Self::Interrupted => "interrupted",
             Self::Queued => "queued",
+            Self::Suspended => "suspended",
         }
     }
 }
