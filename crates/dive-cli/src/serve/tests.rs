@@ -860,6 +860,16 @@ fn http_harness(base: &str, trusted: bool) -> Harness {
             "version: 2\nidentifier: lookup\nname: Lookup\ndescription: Looks up.\nsteps:\n- id: a\n  tool_name: user__lookup\n  input: {issue: ENG-1}\nfinish:\n  output:\n    found: '{{a.found}}'\n",
         )
         .unwrap();
+        std::fs::write(
+            plans.join("approve.yaml"),
+            "version: 2\nidentifier: approve\nname: Approve\ndescription: Asks before looking up.\nsteps:\n- id: go\n  tool_name: ask\n  input:\n    prompt: Look it up?\n    outputSchema: {type: object, required: [ok], properties: {ok: {type: boolean}}}\n    whenUnanswered: default\n    default: {ok: false}\n- id: a\n  tool_name: user__lookup\n  input: {issue: ENG-1}\nfinish:\n  output:\n    ok: '{{go.answer.ok}}'\n    found: '{{a.found}}'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plans.join("each.yaml"),
+            "version: 2\nidentifier: each\nname: Each\ndescription: Asks once per item.\nsteps:\n- id: m\n  tool_name: map\n  input:\n    over: [1, 2]\n    do:\n      tool_name: ask\n      input:\n        prompt: 'Keep {{item}}?'\n        outputSchema: {type: object, required: [ok], properties: {ok: {type: boolean}}}\n        whenUnanswered: default\n        default: {ok: false}\nfinish:\n  output:\n    kept: '{{m}}'\n",
+        )
+        .unwrap();
         if trusted {
             config.http.token_origins = vec![base];
         }
@@ -1353,4 +1363,169 @@ async fn a_runs_saves_go_to_its_tenant_and_its_catalog_is_fixed_when_it_starts()
     let other = h.state.runtime.for_tenant("globex", "bob").await.unwrap();
     assert!(other.tenant().unwrap().tools.is_empty());
     assert!(h.state.runtime.drafted().tools().is_empty());
+}
+
+impl Harness {
+    async fn status_becomes(&self, run: &str, status: &str) -> Value {
+        let reader = self.reader("acme");
+        for _ in 0..500 {
+            let (_, body) = self.get(&format!("/v1/runs/{run}"), &reader).await;
+            if body["status"] == status {
+                return body;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("run {run} never became {status}");
+    }
+
+    fn answer_token(&self, plan: &str, run: &str, sub: &str) -> String {
+        self.token_with(Some(plan), "acme", "", json!({"jti": run, "sub": sub}))
+    }
+}
+
+#[tokio::test]
+async fn an_ask_suspends_the_run_until_its_owner_answers_with_a_fresh_token() {
+    let (base, calls) = app_server().await;
+    let h = http_harness(&base, true);
+    let (_, started) = h.start("approve", "acme", json!({})).await;
+    let run = started["run_id"].as_str().unwrap().to_string();
+    let body = h.status_becomes(&run, "suspended").await;
+    assert_eq!(body["question"]["path"], "step:go", "{body}");
+    assert_eq!(body["question"]["prompt"], "Look it up?", "{body}");
+    assert!(calls.0.lock().unwrap().is_empty());
+    let answers = format!("/v1/runs/{run}/answers");
+    let good = json!({"path": "step:go", "answer": {"ok": true}}).to_string();
+
+    let (status, body) = h
+        .post(
+            &answers,
+            &h.answer_token("approve", &run, "bob@example.com"),
+            &good,
+        )
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "forbidden"),
+        "{body}"
+    );
+    let (status, body) = h
+        .post(&answers, &h.start_token("approve", "acme"), &good)
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "forbidden"),
+        "{body}"
+    );
+    let fresh = h.answer_token("approve", &run, "ada@example.com");
+    let (status, body) = h
+        .post(
+            &answers,
+            &fresh,
+            &json!({"path": "step:go", "answer": {"ok": "yes"}}).to_string(),
+        )
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "invalid_input"),
+        "{body}"
+    );
+    let (status, body) = h
+        .post(
+            &answers,
+            &fresh,
+            &json!({"path": "step:other", "answer": {"ok": true}}).to_string(),
+        )
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "not_asking"),
+        "{body}"
+    );
+
+    let (status, body) = h.post(&answers, &fresh, &good).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let body = h.status_becomes(&run, "completed").await;
+    assert_eq!(body["result"], json!({"ok": true, "found": true}), "{body}");
+    assert_eq!(
+        sent(&calls, "authorization"),
+        Some(format!("Bearer {fresh}"))
+    );
+    let (status, body) = h.post(&answers, &fresh, &good).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "not_asking"),
+        "{body}"
+    );
+
+    let meta = h.state.store.get_run(&run).await.unwrap().unwrap();
+    let stored = h
+        .state
+        .store
+        .load_entries(&meta.session, None)
+        .await
+        .unwrap();
+    let entries = serde_json::to_value(&stored).unwrap();
+    let kinds: Vec<&str> = entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["kind"].as_str().unwrap())
+        .collect();
+    assert!(
+        kinds
+            .windows(3)
+            .any(|three| three == ["ask", "answer", "run_resumed"]),
+        "{kinds:?}"
+    );
+    let answer = entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["kind"] == "answer")
+        .unwrap();
+    assert_eq!(answer["author"], "ada@example.com", "{answer}");
+    assert!(!entries.to_string().contains(&fresh));
+}
+
+#[tokio::test]
+async fn each_ask_inside_a_map_is_answered_once_and_replayed_by_its_path() {
+    let (base, _calls) = app_server().await;
+    let h = http_harness(&base, false);
+    let (_, started) = h.start("each", "acme", json!({})).await;
+    let run = started["run_id"].as_str().unwrap().to_string();
+    let token = h.answer_token("each", &run, "ada@example.com");
+    let mut paths = Vec::new();
+    let reader = h.reader("acme");
+    for keep in [true, false] {
+        let mut asked = None;
+        for _ in 0..500 {
+            let (_, body) = h.get(&format!("/v1/runs/{run}"), &reader).await;
+            if let Some(path) = body["question"]["path"].as_str() {
+                if !paths.iter().any(|seen: &String| seen == path) {
+                    asked = Some(path.to_string());
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let path = asked.expect("the next question was never asked");
+        assert!(!paths.contains(&path), "{path} asked twice");
+        let (status, body) = h
+            .post(
+                &format!("/v1/runs/{run}/answers"),
+                &token,
+                &json!({"path": path, "answer": {"ok": keep}}).to_string(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        paths.push(path);
+    }
+    let body = h.status_becomes(&run, "completed").await;
+    let kept: Vec<bool> = body["result"]["kept"]["results"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{body}"))
+        .iter()
+        .map(|result| result["answer"]["ok"].as_bool().unwrap())
+        .collect();
+    assert_eq!(kept, [true, false], "{body}");
 }

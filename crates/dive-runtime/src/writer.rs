@@ -56,6 +56,7 @@ pub fn holder() -> &'static str {
 enum End {
     Ended(RunEnded),
     Requeued(String),
+    Suspended(Box<dive_core::store::Question>),
 }
 
 enum Op {
@@ -234,6 +235,10 @@ impl RunWriter {
         self.close(End::Requeued(reason.to_string())).await
     }
 
+    pub async fn suspend(self, question: dive_core::store::Question) -> Result<(), FenceError> {
+        self.close(End::Suspended(Box::new(question))).await
+    }
+
     async fn close(self, end: End) -> Result<(), FenceError> {
         self.renewer.abort();
         if self.stopped() {
@@ -317,6 +322,7 @@ async fn flush(
                     match end {
                         End::Ended(ended) => store.end_run(&lease, ended).await,
                         End::Requeued(reason) => store.requeue(&lease, &reason).await,
+                        End::Suspended(question) => store.suspend(&lease, &question).await,
                     }
                 };
                 shared.stopped.store(true, Ordering::SeqCst);
@@ -516,6 +522,20 @@ mod tests {
         }
         async fn requeue(&self, lease: &Lease, reason: &str) -> Result<(), FenceError> {
             self.inner.requeue(lease, reason).await
+        }
+        async fn suspend(
+            &self,
+            lease: &Lease,
+            question: &dive_core::store::Question,
+        ) -> Result<(), FenceError> {
+            self.inner.suspend(lease, question).await
+        }
+        async fn answer(
+            &self,
+            run: &str,
+            answer: &dive_core::store::Answer,
+        ) -> Result<dive_core::store::AnswerOutcome, StoreError> {
+            self.inner.answer(run, answer).await
         }
         async fn claim_queued(
             &self,

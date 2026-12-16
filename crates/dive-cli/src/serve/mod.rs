@@ -259,6 +259,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/runs/{run}", get(runs::show))
         .route("/v1/runs/{run}/entries", get(stream::entries))
         .route("/v1/runs/{run}/cancel", post(runs::cancel))
+        .route("/v1/runs/{run}/answers", post(runs::answer))
         .route("/v1/catalog", get(catalog::list))
         .route(
             "/v1/catalog/{kind}/{name}",

@@ -33,7 +33,7 @@ A session is a chat (`dive ask`, `dive chat`, the workbench) or a plan run (`div
 - A session has at most one run at a time. A run claims the session when it starts, and a second turn while one is running is refused as busy.
 - The process running a run holds a lease on it, renewed every 10 seconds and good for 30. Every write the run makes checks that the lease is still its own. A process that can't renew for 25 seconds stops its run and writes nothing more.
 - When a lease runs out because its process stopped, the next Dive to open the data directory closes the run: a chat turn as `failed`, a plan run as `interrupted`. An interrupted plan run keeps its session.
-- A plan run [`dive serve`](/serve/overview#how-it-runs) started is resumable instead: a shutdown or an expired lease sets it `queued`, keeping its session, and another `dive serve` takes it with a new lease and continues it. Its run file records `resumable`, `lost` (how many times its lease ran out) and the run token it started with, which is removed when the run ends. A fourth expired lease ends it `failed`.
+- A plan run [`dive serve`](/serve/overview#how-it-runs) started is resumable instead: a shutdown or an expired lease sets it `queued`, keeping its session, and another `dive serve` takes it with a new lease and continues it. Its run file records `resumable`, `lost` (how many times its lease ran out) and the run token it started with, which is removed when the run ends. A fourth expired lease ends it `failed`. An `ask` step sets it `suspended`, releasing its lease and recording the question under `asking`; an answer sets it `queued` again and replaces its run token with the one the answer brought.
 - A cancel asked for from another process is stored on the run. The process running it sees the request at its next renewal and stops after the tool call in progress. When no process holds the run, the cancel closes it straight away.
 
 ## Session projects
@@ -77,7 +77,9 @@ Each line of `entries.jsonl` is one entry, written as soon as it finishes. Every
 | `checkpoint` | A top-level plan step's result, written when the step finishes: `step`, `result`, and `branch_steps`, the steps run inside branches and bodies so far. A resumed run starts from these. Only resumable runs write them. |
 | `run_requeued` | The run went back to the queue: `reason`, and `lost: true` when its lease ran out rather than its process shutting down. |
 | `run_resumed` | A process took the queued run and continues it: `generation`, its new lease's number. |
-| `plan_started`, `plan_finished`, `item_started`, `item_finished`, `tool_called`, `ask`, `answer`, `compaction` | Reserved for the steps of plan runs and later features. Dive doesn't write them yet. |
+| `ask` | A resumable run stopped at an `ask` step, at that step's path: `question` with the rendered `prompt`, the answer's `schema` and `default`. |
+| `answer` | The answer to the `ask` at the same path, written by the user who answered: `answer`. A resumed run gives it back to that step. |
+| `plan_started`, `plan_finished`, `item_started`, `item_finished`, `tool_called`, `compaction` | Reserved for the steps of plan runs and later features. Dive doesn't write them yet. |
 
 A user's `message` entry carries `images` when images were attached to it: their [file references](/integrating/mcp/guides/images-and-files), such as `blob:sha256-….png`. Dive loads those files and sends them to the model with the message on every turn.
 

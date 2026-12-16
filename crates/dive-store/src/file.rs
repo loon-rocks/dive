@@ -25,9 +25,9 @@ use crate::layout::{encode_name, read_session, write_atomic, Layout};
 use crate::session::Clock;
 use dive_core::run::Identity;
 use dive_core::store::{
-    Attachment, CancelOutcome, Claimed, Entry, FenceError, Lease, NewSession, Page, Reaped,
-    Renewal, RunEnded, RunMeta, SessionFilter, SessionMeta, SessionPage, Span, StartError,
-    StartRun, Store, StoreError, ToolShape,
+    Answer, AnswerOutcome, Attachment, CancelOutcome, Claimed, Entry, FenceError, Lease,
+    NewSession, Page, Question, Reaped, Renewal, RunEnded, RunMeta, SessionFilter, SessionMeta,
+    SessionPage, Span, StartError, StartRun, Store, StoreError, ToolShape,
 };
 use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
@@ -359,6 +359,20 @@ impl Store for FileStore {
         let lease = lease.clone();
         let reason = reason.to_string();
         self.fenced(move |layout, now| layout.requeue(&lease, &reason, now))
+            .await
+    }
+
+    async fn suspend(&self, lease: &Lease, question: &Question) -> Result<(), FenceError> {
+        let lease = lease.clone();
+        let question = question.clone();
+        self.fenced(move |layout, now| layout.suspend(&lease, &question, now))
+            .await
+    }
+
+    async fn answer(&self, run: &str, answer: &Answer) -> Result<AnswerOutcome, StoreError> {
+        let run = run.to_string();
+        let answer = answer.clone();
+        self.on_layout(move |layout, now| layout.answer(&run, &answer, now))
             .await
     }
 

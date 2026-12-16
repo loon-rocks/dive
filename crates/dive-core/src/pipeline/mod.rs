@@ -40,7 +40,7 @@ pub mod test_run;
 mod tests;
 
 pub use agent::{agent_tool_def, AGENT_TOOL};
-pub use ask::{ask_tool_def, AskResult, WhenUnanswered, ASK_TOOL};
+pub use ask::{answer_problem, ask_tool_def, AskResult, WhenUnanswered, ASK_TOOL};
 pub use authoring::{EditAccepted, EditRejected, WriteError};
 pub use catalog::{CatalogCheck, ToolCatalog};
 pub use compose::{draft_input, COMPOSE_PLAN};

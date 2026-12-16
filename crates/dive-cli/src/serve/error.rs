@@ -34,6 +34,8 @@ pub enum ServeError {
     NameTaken(String),
     #[error("{0}")]
     KindNotAllowed(String),
+    #[error("{0}")]
+    NotAsking(String),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -65,7 +67,7 @@ impl ServeError {
             Self::InvalidToken(_) => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) | Self::KindNotAllowed(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::NameTaken(_) => StatusCode::CONFLICT,
+            Self::NameTaken(_) | Self::NotAsking(_) => StatusCode::CONFLICT,
             Self::Duplicate { .. } | Self::JtiTaken => StatusCode::CONFLICT,
             Self::InvalidInput { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Self::PlanUnavailable(_) | Self::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
@@ -87,6 +89,7 @@ impl ServeError {
             Self::ShuttingDown => "shutting_down",
             Self::NameTaken(_) => dive_core::catalog::NAME_TAKEN,
             Self::KindNotAllowed(_) => dive_core::catalog::KIND_NOT_ALLOWED,
+            Self::NotAsking(_) => "not_asking",
             Self::Internal(_) => "internal",
         }
     }

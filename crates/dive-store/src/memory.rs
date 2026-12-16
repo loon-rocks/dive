@@ -3,9 +3,9 @@
 
 use crate::session::{self as ops, Clock};
 use dive_core::store::{
-    check_batch, Attachment, CancelOutcome, Claimed, Entry, FenceError, Lease, NewSession, Page,
-    Reaped, Renewal, RunEnded, RunMeta, SessionFilter, SessionMeta, SessionPage, Span, StartError,
-    StartRun, Store, StoreError, ToolShape,
+    check_batch, Answer, AnswerOutcome, Attachment, CancelOutcome, Claimed, Entry, FenceError,
+    Lease, NewSession, Page, Question, Reaped, Renewal, RunEnded, RunMeta, SessionFilter,
+    SessionMeta, SessionPage, Span, StartError, StartRun, Store, StoreError, ToolShape,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -271,6 +271,34 @@ impl Store for MemoryStore {
         let entry = ops::requeue(&mut held.meta, run, last, reason, false, now);
         held.entries.push(entry);
         Ok(())
+    }
+
+    async fn suspend(&self, lease: &Lease, question: &Question) -> Result<(), FenceError> {
+        let now = self.now();
+        let mut inner = self.lock();
+        let (held, run) = inner.held(lease)?;
+        let last = held.last_seq();
+        let entry = ops::suspend(&mut held.meta, run, last, question, now);
+        held.entries.push(entry);
+        Ok(())
+    }
+
+    async fn answer(&self, run: &str, answer: &Answer) -> Result<AnswerOutcome, StoreError> {
+        let now = self.now();
+        let mut inner = self.lock();
+        let Inner { sessions, runs, .. } = &mut *inner;
+        let meta = runs.get_mut(run).ok_or_else(|| no_run(run))?;
+        let held = sessions
+            .get_mut(&meta.session)
+            .ok_or_else(|| no_session(&meta.session))?;
+        let last = held.last_seq();
+        match ops::answer(&mut held.meta, meta, last, answer, now) {
+            Ok(entry) => {
+                held.entries.push(entry);
+                Ok(AnswerOutcome::Queued)
+            }
+            Err(outcome) => Ok(outcome),
+        }
     }
 
     async fn claim_queued(

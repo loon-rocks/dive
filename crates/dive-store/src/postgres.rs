@@ -1,8 +1,9 @@
 use crate::session::{self as ops, Clock};
 use dive_core::store::{
-    check_batch, messages_in, Attachment, CancelOutcome, Claimed, Entry, FenceError, Lease,
-    NewSession, Page, Reaped, Renewal, RunEnded, RunMeta, SessionFilter, SessionMeta, SessionPage,
-    Span, StartError, StartRun, Store, StoreError, ToolShape,
+    check_batch, messages_in, Answer, AnswerOutcome, Attachment, CancelOutcome, Claimed, Entry,
+    FenceError, Lease, NewSession, Page, Question, Reaped, Renewal, RunEnded, RunMeta,
+    SessionFilter, SessionMeta, SessionPage, Span, StartError, StartRun, Store, StoreError,
+    ToolShape,
 };
 use serde_json::Value;
 use sqlx::migrate::Migrator;
@@ -337,11 +338,18 @@ impl PgStore {
         let session = session_for(&mut tx, &lease.session, "update")
             .await?
             .ok_or(FenceError::LeaseLost)?;
-        let run = run_in(&mut tx, &lease.run)
-            .await?
-            .ok_or(FenceError::LeaseLost)?;
-        ops::fence(&session, lease)?;
-        Ok((tx, session, run, now))
+        let run = run_in(&mut tx, &lease.run).await?;
+        let fenced = match run {
+            Some(run) => ops::fence(&session, lease).map(|()| run),
+            None => Err(FenceError::LeaseLost),
+        };
+        match fenced {
+            Ok(run) => Ok((tx, session, run, now)),
+            Err(error) => {
+                tx.rollback().await.map_err(db)?;
+                Err(error)
+            }
+        }
     }
 
     async fn existing_run(&self, id: &str) -> Result<Option<String>, StoreError> {
@@ -606,6 +614,39 @@ impl Store for PgStore {
         write_run(&mut tx, &run).await?;
         insert_entries(&mut tx, &lease.session, &[entry]).await?;
         Ok(commit(tx).await?)
+    }
+
+    async fn suspend(&self, lease: &Lease, question: &Question) -> Result<(), FenceError> {
+        let (mut tx, mut session, mut run, now) = self.leased(lease).await?;
+        let last = last_seq(&mut tx, &lease.session).await?;
+        let entry = ops::suspend(&mut session, &mut run, last, question, now);
+        write_session(&mut tx, &session).await?;
+        write_run(&mut tx, &run).await?;
+        insert_entries(&mut tx, &lease.session, &[entry]).await?;
+        Ok(commit(tx).await?)
+    }
+
+    async fn answer(&self, run: &str, answer: &Answer) -> Result<AnswerOutcome, StoreError> {
+        let session_id = self.existing_run(run).await?.ok_or_else(|| no_run(run))?;
+        let mut tx = self.begin().await?;
+        let now = self.now(&mut tx).await?;
+        let mut session = session_for(&mut tx, &session_id, "update")
+            .await?
+            .ok_or_else(|| no_session(&session_id))?;
+        let mut meta = run_in(&mut tx, run).await?.ok_or_else(|| no_run(run))?;
+        let last = last_seq(&mut tx, &session_id).await?;
+        let entry = match ops::answer(&mut session, &mut meta, last, answer, now) {
+            Ok(entry) => entry,
+            Err(outcome) => {
+                tx.rollback().await.map_err(db)?;
+                return Ok(outcome);
+            }
+        };
+        write_run(&mut tx, &meta).await?;
+        write_session(&mut tx, &session).await?;
+        insert_entries(&mut tx, &session_id, &[entry]).await?;
+        commit(tx).await?;
+        Ok(AnswerOutcome::Queued)
     }
 
     async fn claim_queued(

@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use dive_core::store::{
-    Attachment, CancelOutcome, Claimed, Entry, FenceError, Lease, NewSession, Page, Reaped,
-    Renewal, RunEnded, RunMeta, SessionFilter, SessionMeta, SessionPage, Span, StartError,
-    StartRun, Store, StoreError, ToolShape,
+    Answer, AnswerOutcome, Attachment, CancelOutcome, Claimed, Entry, FenceError, Lease,
+    NewSession, Page, Question, Reaped, Renewal, RunEnded, RunMeta, SessionFilter, SessionMeta,
+    SessionPage, Span, StartError, StartRun, Store, StoreError, ToolShape,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -147,6 +147,18 @@ impl Store for ScopedStore {
     async fn requeue(&self, lease: &Lease, reason: &str) -> Result<(), FenceError> {
         self.fenced(lease).await?;
         self.inner.requeue(lease, reason).await
+    }
+
+    async fn suspend(&self, lease: &Lease, question: &Question) -> Result<(), FenceError> {
+        self.fenced(lease).await?;
+        self.inner.suspend(lease, question).await
+    }
+
+    async fn answer(&self, run: &str, answer: &Answer) -> Result<AnswerOutcome, StoreError> {
+        if self.run(run).await?.is_none() {
+            return Err(StoreError(format!("no run {run}")));
+        }
+        self.inner.answer(run, answer).await
     }
 
     async fn claim_queued(
