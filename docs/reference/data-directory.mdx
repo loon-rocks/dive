@@ -42,7 +42,7 @@ A session is a chat (`dive ask`, `dive chat`, the workbench) or a plan run (`div
 
 ## Session attachments
 
-`session.json` lists the things a session works on under `attachments`, left out when there are none. Each attachment has a `kind`, plus fields of its own. A session carries at most one attachment of each kind.
+`session.json` lists the things a session works on under `attachments`, left out when there are none. Each attachment has a `kind`, plus fields of its own. A session carries at most one attachment of each kind. An action on an attachment, such as saving or discarding a network draft, updates its record even when the tool calls it makes can't be written to the session's entries, for example while another run holds the session; the action then reports that error.
 
 | Kind | Fields |
 | --- | --- |
