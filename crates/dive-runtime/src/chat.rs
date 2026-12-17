@@ -5,6 +5,7 @@ use crate::runtime::{resolve_session, starting_agent, title_from, PipelineHooks,
 use crate::workbench::agents::Start;
 use crate::workbench::attachment::{NetworkAttachment, NetworkSetup};
 use crate::workbench::ArtifactKind;
+pub use crate::writer::StoreLost;
 use crate::writer::{LeaseTiming, RunWriter};
 use anyhow::{Context, Result};
 use dive_core::agent::conversation::{Conversation, ConversationTurn};
@@ -766,8 +767,12 @@ impl ChatSession {
                     }
                     let ended = RunEnded::completed(Some(Value::String(turn.text.clone())))
                         .with_usage(usage_value);
+                    let lost = writer.lost();
                     if let Err(error) = writer.finish(ended).await {
-                        persist_error.get_or_insert(error.into());
+                        persist_error.get_or_insert(match lost {
+                            Some(lost) => lost.into(),
+                            None => error.into(),
+                        });
                     }
                 }
                 if let Err(error) = self.record_attachments().await {
@@ -792,11 +797,16 @@ impl ChatSession {
                 })
             }
             Err(error) => {
+                let lost = writer.as_ref().and_then(RunWriter::lost);
+                let reported = match &lost {
+                    Some(lost) => lost.to_string(),
+                    None => error.to_string(),
+                };
                 self.events
-                    .run_finished(&serde_json::json!({"error": error.to_string()}), true);
+                    .run_finished(&serde_json::json!({ "error": reported }), true);
                 let failure =
                     error.downcast_ref::<dive_core::agent::conversation::ConversationError>();
-                if let Some(writer) = writer {
+                if let Some(writer) = writer.filter(|_| lost.is_none()) {
                     let cancelled = error.downcast_ref::<crate::cancel::Cancelled>().is_some()
                         || writer.cancel_requested();
                     if let Some(dive_core::agent::conversation::ConversationError::Turn {
@@ -821,7 +831,7 @@ impl ChatSession {
                         tracing::warn!(error = %problem, "the failed turn couldn't be closed");
                     }
                 }
-                if failure.is_some() {
+                if failure.is_some() || lost.is_some() {
                     self.fresh_session = false;
                 }
                 if self.fresh_session {
@@ -832,7 +842,10 @@ impl ChatSession {
                     self.recorded_agent = None;
                     self.fresh_session = false;
                 }
-                Err(error)
+                Err(match lost {
+                    Some(lost) => lost.into(),
+                    None => error,
+                })
             }
         };
         if !usage.is_empty() {
@@ -1475,6 +1488,7 @@ mod tests {
             error.downcast_ref::<crate::cancel::Cancelled>().is_some(),
             "{error}"
         );
+        assert!(error.downcast_ref::<StoreLost>().is_none(), "{error}");
         assert!(
             finished.load(std::sync::atomic::Ordering::SeqCst),
             "the tool call finished"
@@ -1588,6 +1602,7 @@ mod tests {
             error.downcast_ref::<crate::cancel::Cancelled>().is_some(),
             "{error}"
         );
+        assert!(error.downcast_ref::<StoreLost>().is_none(), "{error}");
         assert_eq!(
             canceller.await.unwrap(),
             dive_core::store::CancelOutcome::Signalled
@@ -1613,6 +1628,94 @@ mod tests {
         );
         let meta = other.get_session(&id).await.unwrap().unwrap();
         assert!(meta.active_run.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_turn_whose_store_refuses_its_writes_returns_store_lost_after_the_last_written_entry()
+    {
+        let mut config = dive_config::Config::default();
+        config.tools.paths = Vec::new();
+        config.plans.paths = Vec::new();
+        let provider: Arc<dyn ChatProvider> = Arc::new(Delayed(Mutex::new(
+            vec![call("slow__wait", json!({})), text("after")].into(),
+        )));
+        let router = ModelRouter::with_providers(
+            HashMap::from([("scripted".to_string(), provider)]),
+            ModelRoles::from([(
+                "default",
+                ModelChoice {
+                    kind: None,
+                    provider: "scripted".to_string(),
+                    model: "scripted".to_string(),
+                    temperature: None,
+                    description: None,
+                    fallbacks: Vec::new(),
+                    context_window: None,
+                    images: None,
+                },
+            )]),
+        );
+        let options = RuntimeOptions {
+            storage_backend: Some("memory".to_string()),
+            ..Default::default()
+        };
+        let runtime =
+            Runtime::with_router(config, InstalledPacks::default(), options, router).unwrap();
+        let store: Arc<dyn Store> = Arc::new(crate::writer::tests::Flaky::refusing_after(2));
+        let cancel = CancelHandle::new();
+        let events: Arc<dyn EventSink> = Arc::new(NullSink);
+        let hooks = PipelineHooks {
+            cancel: Some(cancel.clone()),
+            ..Default::default()
+        };
+        let mut conversation = runtime
+            .conversation(&store, events.clone(), hooks)
+            .await
+            .unwrap();
+        conversation.agents = Arc::new(AgentSet::layered(
+            builtin_agents(&["name: waiter\ndescription: waits\nmodel: chat\ntools: [slow__wait]\nsystem_prompt: Wait.\n"]),
+            Vec::new(),
+        ));
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        conversation.catalog = cancel.track(Arc::new(Slow {
+            finished: finished.clone(),
+        }));
+        let mut chat = ChatStart::resolve(&runtime, store.clone(), Some("waiter"), None)
+            .await
+            .unwrap()
+            .over(conversation, events, None, Some(cancel.clone()))
+            .await
+            .unwrap();
+
+        let Err(error) = chat.send("wait for it").await else {
+            panic!("the turn should stop when the store refuses its writes");
+        };
+        assert!(
+            error.downcast_ref::<crate::cancel::Cancelled>().is_none(),
+            "{error}"
+        );
+        let lost = error
+            .downcast_ref::<StoreLost>()
+            .unwrap_or_else(|| panic!("the turn returns StoreLost: {error}"));
+        assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
+        let id = chat
+            .session()
+            .expect("a turn that lost the store keeps its session")
+            .id
+            .clone();
+        assert_eq!(lost.session, id);
+        assert_eq!(lost.reason, "its lease was lost");
+        let entries = store.load_entries(&id, None).await.unwrap();
+        let last = entries.last().unwrap();
+        assert_eq!(lost.last_seq, last.seq);
+        assert_eq!(lost.run, last.run_id);
+        assert!(matches!(
+            &last.body,
+            dive_core::EntryBody::Message {
+                message: dive_llm::types::ChatMessage::Assistant { tool_calls, .. }
+            } if !tool_calls.is_empty()
+        ));
+        assert!(error.to_string().contains(&format!("entry {}", last.seq)));
     }
 
     #[tokio::test]
