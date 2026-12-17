@@ -410,6 +410,7 @@ fn synthetic_runs(
             lost: 0,
             token: None,
             asking: None,
+            answer_jtis: Vec::new(),
         });
     }
     (log.entries, runs)

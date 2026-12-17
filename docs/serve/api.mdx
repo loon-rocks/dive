@@ -88,10 +88,20 @@ data: {"seq":8,"run_id":"7f3c…","at":1762880620004,"author":"run","kind":"run_
 ```
 
 - **Entries.** Each goes out as an `entry` event whose `id` is its `seq`. The data is the entry as the [data directory](/reference/data-directory#session-entries) stores it. A [chat turn](/serve/chat) writes `run_started`, its `message` entries (the user's message, each reply, tool call and tool result), `handoff`, `agent_started` and `agent_finished` entries, and `run_ended`. A plan run writes `run_started`, a `step_started` and `step_finished` pair per step (at path `step:<id>`, or `plan:<name>/step:<id>` inside a called plan), a `checkpoint` after each top-level step, `run_requeued` and `run_resumed` when it moves to another process, `ask` when an `ask` step suspends it and `answer` when its user answers, `cancel_requested` when someone cancels it, and `run_ended`.
+- **Suspended.** When the run stops at an `ask` step, the `ask` entry is followed by a `suspended` event with no `id`. Its data is the run's `question`: the step's `path`, the rendered `prompt`, the `schema` an answer must match, and its `default` when it has one. [Answer it](#answer-a-question) and the same stream carries on with the `answer` entry, the resumed run's entries and `run_ended`. A stream opened or reconnected while the run is suspended sends `suspended` once it has replayed the entries after `Last-Event-ID`; a replay of a run that has moved past its question doesn't.
+
+  ```text
+  id: 3
+  event: entry
+  data: {"seq":3,"run_id":"7f3c…","path":"step:approve","at":1762880533120,"author":"run","kind":"ask","question":{"prompt":"Ship it?","schema":{"type":"object"},"default":null}}
+
+  event: suspended
+  data: {"path":"step:approve","prompt":"Ship it?","schema":{"type":"object"}}
+  ```
 - **Text.** Model text streams as `delta` events with no `id`, from the process running the run. They aren't stored, so a reconnect doesn't replay them.
 - **Where a stream starts.** Without `Last-Event-ID` it starts at the run's first entry. With it, it sends every entry after that seq from the log, then follows live, so a client that reconnects with the last id it saw misses nothing.
 - **Heartbeats.** A `: heartbeat` comment goes out after `[serve].heartbeat_secs` without other traffic, 15 by default.
-- **End.** The stream closes after `run_ended`. Watching a finished run replays its entries and closes.
+- **End.** The stream closes after `run_ended`, and only then: a suspended run's stream stays open, with heartbeats, until the run is answered or cancelled. Watching a finished run replays its entries and closes.
 - **Without SSE.** `Accept: application/json` returns the entries after `?after=<seq>` as a JSON array, without following.
 
 ## Answer a question
@@ -105,7 +115,8 @@ Authorization: Bearer <a fresh run token>
 
 Returns 202 with the run, now `queued`; a process picks it up within 2 seconds.
 
-- **Who answers.** Only the user who started the run. The token's `sub` must be the run's starter, its `tenant` the run's tenant, and its `jti` the run's id. Sign it like a start token; the run's `http` tools send it as the bearer token from then on, so it should outlive the rest of the run.
+- **Who answers.** Only the user who started the run. The token's `sub` must be the run's starter, its `tenant` the run's tenant, and its `plan` claim the run's plan. Sign it like a start token, with a new `jti` for each answer; the run's `http` tools send it as the bearer token from then on, so it should outlive the rest of the run.
+- **A fresh `jti`.** A token whose `jti` started a run, the start token of this run included, or brought an earlier answer to this run gets `409 idempotency_violation`, so a replayed answer can't move the run on or swap in an old token.
 - **Which question.** `path` is the suspended run's `question.path`. The answer must match `question.schema`.
 - **Inside `map`.** Each item's `ask` has its own path and is asked in turn; an answered one keeps its answer when the step runs again.
 
@@ -128,11 +139,11 @@ Every error has one shape:
 | Status | `code` | When |
 | --- | --- | --- |
 | 400 | `bad_request` | The body isn't JSON or has no `input`, a chat turn's input isn't user text, or `Last-Event-ID` isn't a seq |
-| 401 | `invalid_token` | No token, a bad signature, the wrong `iss` or `aud`, expired, or no `sub`, `tenant` or start `jti` |
-| 403 | `forbidden` | A missing scope, a `plan` claim that differs from the path, a `session` claim that differs from the turn's `conversation`, or another tenant's conversation |
+| 401 | `invalid_token` | No token, a bad signature, the wrong `iss` or `aud`, expired, or no `sub`, `tenant`, or `jti` on a start, a chat turn or an answer |
+| 403 | `forbidden` | A missing scope, a `plan` claim that differs from the path, a `session` claim that differs from the turn's `conversation`, another tenant's conversation, an answer whose `plan` claim differs from the run's plan, or an answer from someone other than the run's starter |
 | 403 | `tool_kind_not_allowed` | A catalog save of a tool kind `[catalog].tool_kinds` leaves out |
 | 404 | `not_found` | An unknown plan, model or conversation, or a run that doesn't exist or belongs to another tenant |
-| 409 | `idempotency_violation` | The start's or turn's `jti` already started a run; `run_id` and `session_id` name it |
+| 409 | `idempotency_violation` | The start's or turn's `jti` already started a run; `run_id` and `session_id` name it. On an answer, the token's `jti` started a run or brought an earlier answer |
 | 409 | `turn_in_progress` | A chat turn in a conversation where another turn is running; `run_id` and `session_id` name it |
 | 409 | `not_asking` | An answer to a run that isn't suspended, or to a question other than the one it waits on |
 | 409 | `name_taken` | A catalog save under a name the deployment already uses |

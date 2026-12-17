@@ -1,6 +1,6 @@
 use super::auth::Caller;
 use super::error::{ErrorBody, ServeError};
-use super::runs::owned_run;
+use super::runs::{owned_run, QuestionBody};
 use super::{AppState, Delta};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap};
@@ -8,6 +8,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use dive_core::store::{Entry, StoreError};
+use dive_runtime::ops::run::Followed;
 use futures::stream::{BoxStream, Stream, StreamExt};
 use serde::Deserialize;
 use std::convert::Infallible;
@@ -104,7 +105,7 @@ pub async fn entries(
         return Ok(Json(entries).into_response());
     }
     let after = last_event_id(&headers)?.or(query.after);
-    let entries = dive_runtime::ops::run::follow(state.store.clone(), &meta, after, state.poll);
+    let entries = dive_runtime::ops::run::follow_run(state.store.clone(), &meta, after, state.poll);
     let events = watch(entries.boxed(), state.deltas(&run));
     Ok(Sse::new(events)
         .keep_alive(KeepAlive::new().interval(state.heartbeat).text("heartbeat"))
@@ -112,7 +113,7 @@ pub async fn entries(
 }
 
 struct Watch {
-    entries: BoxStream<'static, Result<Entry, StoreError>>,
+    entries: BoxStream<'static, Result<Followed, StoreError>>,
     deltas: Option<broadcast::Receiver<Delta>>,
 }
 
@@ -139,15 +140,25 @@ fn entry_event(entry: &Entry) -> Event {
         .unwrap_or_else(|_| Event::default().event("entry").id(entry.seq.to_string()))
 }
 
+fn suspended_event(question: dive_core::store::Question) -> Event {
+    Event::default()
+        .event("suspended")
+        .json_data(QuestionBody::from(question))
+        .unwrap_or_else(|_| Event::default().event("suspended"))
+}
+
 pub fn watch(
-    entries: BoxStream<'static, Result<Entry, StoreError>>,
+    entries: BoxStream<'static, Result<Followed, StoreError>>,
     deltas: Option<broadcast::Receiver<Delta>>,
 ) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
     futures::stream::unfold(Watch { entries, deltas }, |mut watch| async move {
         tokio::select! {
             biased;
             next = watch.entries.next() => match next {
-                Some(Ok(entry)) => Some((Ok(entry_event(&entry)), watch)),
+                Some(Ok(Followed::Entry(entry))) => Some((Ok(entry_event(&entry)), watch)),
+                Some(Ok(Followed::Suspended(question))) => {
+                    Some((Ok(suspended_event(question)), watch))
+                }
                 Some(Err(error)) => {
                     tracing::error!(error = %error, "couldn't read a run's entries");
                     None

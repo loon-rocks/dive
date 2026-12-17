@@ -563,6 +563,7 @@ fn answer(path: &str, token: Option<&str>) -> Answer {
         by: "ada".to_string(),
         value: serde_json::json!({"ok": true}),
         token: token.map(SealedToken::new),
+        jti: None,
     }
 }
 
@@ -627,6 +628,60 @@ pub async fn a_suspended_run_waits_for_its_answer_then_queues_once_with_the_new_
     assert_eq!(entries[1].path, "step:approve", "{}", h.name);
     assert_eq!(entries[2].author, "ada", "{}", h.name);
     assert_eq!(entries[2].path, "step:approve", "{}", h.name);
+}
+
+pub async fn an_answer_jti_is_used_once_per_run(h: &Handles) {
+    let session = plan(h.one.as_ref()).await;
+    let lease = h
+        .one
+        .start_run(resumable("r", &session, "one"))
+        .await
+        .unwrap();
+    h.one
+        .suspend(&lease, &question("step:approve"))
+        .await
+        .unwrap();
+    let reply = Answer {
+        jti: Some("answer-1".to_string()),
+        ..answer("step:approve", Some("fresh"))
+    };
+    assert_eq!(
+        h.one.answer("r", &reply).await.unwrap(),
+        AnswerOutcome::Queued,
+        "{}",
+        h.name
+    );
+    assert_eq!(
+        h.two.get_run("r").await.unwrap().unwrap().answer_jtis,
+        ["answer-1"],
+        "{}",
+        h.name
+    );
+    let claim = h.two.claim_queued("two", 5, &[]).await.unwrap().remove(0);
+    h.two
+        .suspend(&claim.lease, &question("step:again"))
+        .await
+        .unwrap();
+    let replay = Answer {
+        path: "step:again".to_string(),
+        ..reply.clone()
+    };
+    assert_eq!(
+        h.two.answer("r", &replay).await.unwrap(),
+        AnswerOutcome::JtiUsed,
+        "{}",
+        h.name
+    );
+    let fresh = Answer {
+        jti: Some("answer-2".to_string()),
+        ..replay
+    };
+    assert_eq!(
+        h.one.answer("r", &fresh).await.unwrap(),
+        AnswerOutcome::Queued,
+        "{}",
+        h.name
+    );
 }
 
 pub async fn a_cancel_ends_a_suspended_run_and_a_late_answer_finds_nothing_to_answer(h: &Handles) {

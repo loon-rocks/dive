@@ -1378,9 +1378,97 @@ impl Harness {
         panic!("run {run} never became {status}");
     }
 
-    fn answer_token(&self, plan: &str, run: &str, sub: &str) -> String {
-        self.token_with(Some(plan), "acme", "", json!({"jti": run, "sub": sub}))
+    fn answer_token(&self, plan: &str, sub: &str) -> String {
+        self.token_with(Some(plan), "acme", "", json!({"sub": sub}))
     }
+
+    async fn next_question(&self, run: &str, seen: &[String]) -> String {
+        let reader = self.reader("acme");
+        for _ in 0..500 {
+            let (_, body) = self.get(&format!("/v1/runs/{run}"), &reader).await;
+            if let Some(path) = body["question"]["path"].as_str() {
+                if !seen.iter().any(|old| old == path) {
+                    return path.to_string();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("run {run} never asked a new question");
+    }
+
+    async fn open_sse(&self, run: &str, last: Option<u64>) -> SseReader {
+        let mut request = Request::get(format!("/v1/runs/{run}/entries"))
+            .header("authorization", format!("Bearer {}", self.reader("acme")))
+            .header("accept", "text/event-stream");
+        if let Some(last) = last {
+            request = request.header("last-event-id", last.to_string());
+        }
+        let response = self
+            .app()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        SseReader {
+            body: response.into_body(),
+            buffer: String::new(),
+        }
+    }
+}
+
+type SseEvent = (Option<u64>, String, Value);
+
+struct SseReader {
+    body: Body,
+    buffer: String,
+}
+
+impl SseReader {
+    async fn next(&mut self) -> Option<SseEvent> {
+        loop {
+            while let Some(end) = self.buffer.find("\n\n") {
+                let block: String = self.buffer.drain(..end + 2).collect();
+                if let Some(event) = parse_sse(&block).into_iter().next() {
+                    return Some(event);
+                }
+            }
+            let frame = tokio::time::timeout(Duration::from_secs(20), self.body.frame())
+                .await
+                .expect("the stream went quiet")?
+                .unwrap();
+            if let Ok(data) = frame.into_data() {
+                self.buffer.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+    }
+
+    async fn until(&mut self, event: &str) -> Vec<SseEvent> {
+        let mut seen = Vec::new();
+        while let Some(next) = self.next().await {
+            let done = next.1 == event;
+            seen.push(next);
+            if done {
+                return seen;
+            }
+        }
+        panic!("the stream ended before a {event} event: {seen:?}");
+    }
+
+    async fn rest(&mut self) -> Vec<SseEvent> {
+        let mut seen = Vec::new();
+        while let Some(next) = self.next().await {
+            seen.push(next);
+        }
+        seen
+    }
+}
+
+fn entry_kinds(events: &[SseEvent]) -> Vec<&str> {
+    events
+        .iter()
+        .filter(|(_, event, _)| event == "entry")
+        .map(|(_, _, data)| data["kind"].as_str().unwrap_or_default())
+        .collect()
 }
 
 #[tokio::test]
@@ -1399,7 +1487,7 @@ async fn an_ask_suspends_the_run_until_its_owner_answers_with_a_fresh_token() {
     let (status, body) = h
         .post(
             &answers,
-            &h.answer_token("approve", &run, "bob@example.com"),
+            &h.answer_token("approve", "bob@example.com"),
             &good,
         )
         .await;
@@ -1408,15 +1496,7 @@ async fn an_ask_suspends_the_run_until_its_owner_answers_with_a_fresh_token() {
         (StatusCode::FORBIDDEN, "forbidden"),
         "{body}"
     );
-    let (status, body) = h
-        .post(&answers, &h.start_token("approve", "acme"), &good)
-        .await;
-    assert_eq!(
-        (status, code(&body)),
-        (StatusCode::FORBIDDEN, "forbidden"),
-        "{body}"
-    );
-    let fresh = h.answer_token("approve", &run, "ada@example.com");
+    let fresh = h.answer_token("approve", "ada@example.com");
     let (status, body) = h
         .post(
             &answers,
@@ -1450,7 +1530,13 @@ async fn an_ask_suspends_the_run_until_its_owner_answers_with_a_fresh_token() {
         sent(&calls, "authorization"),
         Some(format!("Bearer {fresh}"))
     );
-    let (status, body) = h.post(&answers, &fresh, &good).await;
+    let (status, body) = h
+        .post(
+            &answers,
+            &h.answer_token("approve", "ada@example.com"),
+            &good,
+        )
+        .await;
     assert_eq!(
         (status, code(&body)),
         (StatusCode::CONFLICT, "not_asking"),
@@ -1493,27 +1579,13 @@ async fn each_ask_inside_a_map_is_answered_once_and_replayed_by_its_path() {
     let h = http_harness(&base, false);
     let (_, started) = h.start("each", "acme", json!({})).await;
     let run = started["run_id"].as_str().unwrap().to_string();
-    let token = h.answer_token("each", &run, "ada@example.com");
     let mut paths = Vec::new();
-    let reader = h.reader("acme");
     for keep in [true, false] {
-        let mut asked = None;
-        for _ in 0..500 {
-            let (_, body) = h.get(&format!("/v1/runs/{run}"), &reader).await;
-            if let Some(path) = body["question"]["path"].as_str() {
-                if !paths.iter().any(|seen: &String| seen == path) {
-                    asked = Some(path.to_string());
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let path = asked.expect("the next question was never asked");
-        assert!(!paths.contains(&path), "{path} asked twice");
+        let path = h.next_question(&run, &paths).await;
         let (status, body) = h
             .post(
                 &format!("/v1/runs/{run}/answers"),
-                &token,
+                &h.answer_token("each", "ada@example.com"),
                 &json!({"path": path, "answer": {"ok": keep}}).to_string(),
             )
             .await;
@@ -2308,4 +2380,176 @@ async fn a_conversation_continues_across_two_replicas_on_postgres() {
     assert_eq!(running.await.unwrap(), StatusCode::OK);
     let said = script.said();
     assert!(said.last().unwrap().contains("Noted: blue."), "{said:?}");
+}
+
+#[tokio::test]
+async fn an_answer_token_must_claim_the_runs_plan() {
+    let (base, _calls) = app_server().await;
+    let h = http_harness(&base, false);
+    let (_, started) = h.start("approve", "acme", json!({})).await;
+    let run = started["run_id"].as_str().unwrap().to_string();
+    h.status_becomes(&run, "suspended").await;
+    let answers = format!("/v1/runs/{run}/answers");
+    let good = json!({"path": "step:go", "answer": {"ok": true}}).to_string();
+    for token in [
+        h.answer_token("lookup", "ada@example.com"),
+        h.token_with(None, "acme", "", json!({})),
+    ] {
+        let (status, body) = h.post(&answers, &token, &good).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::FORBIDDEN, "forbidden"),
+            "{body}"
+        );
+    }
+    let (status, body) = h
+        .post(
+            &answers,
+            &h.answer_token("approve", "ada@example.com"),
+            &good,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+#[tokio::test]
+async fn an_answer_needs_a_jti_no_run_and_no_earlier_answer_used() {
+    let (base, _calls) = app_server().await;
+    let h = http_harness(&base, false);
+    let start = h.start_token("each", "acme");
+    let (_, started) = h
+        .post("/v1/plans/each/runs", &start, "{\"input\": {}}")
+        .await;
+    let run = started["run_id"].as_str().unwrap().to_string();
+    let other = h.start_token("each", "acme");
+    let (status, _) = h
+        .post("/v1/plans/each/runs", &other, "{\"input\": {}}")
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let answers = format!("/v1/runs/{run}/answers");
+    let first = h.next_question(&run, &[]).await;
+    let body_for = |path: &str| json!({"path": path, "answer": {"ok": true}}).to_string();
+
+    for used in [&start, &other] {
+        let (status, body) = h.post(&answers, used, &body_for(&first)).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::CONFLICT, "idempotency_violation"),
+            "{body}"
+        );
+    }
+    let fresh = h.answer_token("each", "ada@example.com");
+    let (status, body) = h.post(&answers, &fresh, &body_for(&first)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    let second = h.next_question(&run, std::slice::from_ref(&first)).await;
+    let (status, body) = h.post(&answers, &fresh, &body_for(&second)).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "idempotency_violation"),
+        "{body}"
+    );
+    let (status, body) = h
+        .post(
+            &answers,
+            &h.answer_token("each", "ada@example.com"),
+            &body_for(&second),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    h.status_becomes(&run, "completed").await;
+}
+
+#[tokio::test]
+async fn a_watcher_sees_the_run_suspend_at_an_ask_and_follows_it_through_the_answer() {
+    let (base, _calls) = app_server().await;
+    let h = http_harness(&base, false);
+    let (_, started) = h.start("approve", "acme", json!({})).await;
+    let run = started["run_id"].as_str().unwrap().to_string();
+    h.status_becomes(&run, "suspended").await;
+
+    let mut watch = h.open_sse(&run, None).await;
+    let before = watch.until("suspended").await;
+    let (_, _, suspended) = before.last().unwrap();
+    assert_eq!(suspended["path"], "step:go", "{suspended}");
+    assert_eq!(suspended["prompt"], "Look it up?", "{suspended}");
+    assert_eq!(
+        suspended["schema"]["required"],
+        json!(["ok"]),
+        "{suspended}"
+    );
+    let (ask_seq, kind, ask) = &before[before.len() - 2];
+    assert_eq!(
+        (kind.as_str(), &ask["kind"]),
+        ("entry", &json!("ask")),
+        "{ask}"
+    );
+    assert_eq!(
+        before
+            .iter()
+            .filter(|(_, event, _)| event == "suspended")
+            .count(),
+        1
+    );
+
+    let mut again = h.open_sse(&run, *ask_seq).await;
+    let resumed = again.until("suspended").await;
+    assert_eq!(resumed.len(), 1, "{resumed:?}");
+    assert_eq!(resumed[0].0, None);
+    assert_eq!(resumed[0].2["path"], "step:go");
+
+    let (status, body) = h
+        .post(
+            &format!("/v1/runs/{run}/answers"),
+            &h.answer_token("approve", "ada@example.com"),
+            &json!({"path": "step:go", "answer": {"ok": true}}).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    for events in [watch.rest().await, again.rest().await] {
+        let kinds = entry_kinds(&events);
+        assert_eq!(kinds.first(), Some(&"answer"), "{kinds:?}");
+        assert!(kinds.contains(&"run_resumed"), "{kinds:?}");
+        assert_eq!(kinds.last(), Some(&"run_ended"), "{kinds:?}");
+        assert!(!events.iter().any(|(_, event, _)| event == "suspended"));
+    }
+
+    let replay = h.sse(&run, "acme", None).await;
+    assert!(entry_kinds(&replay).contains(&"ask"));
+    assert!(!replay.iter().any(|(_, event, _)| event == "suspended"));
+}
+
+#[tokio::test]
+async fn a_chat_turn_never_takes_an_answer_and_its_stream_never_suspends() {
+    let (h, _) = chat_harness(vec![Say::Text("Noted.")]);
+    let session = h.conversation("acme").await;
+    let turn = h.turn_token("acme", &session, Some("turn-a"));
+    let (status, body) = h.turn(&turn, &session, "Hello").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    h.finished("turn-a", "acme").await;
+    let answers = "/v1/runs/turn-a/answers";
+    let reply = json!({"path": "step:go", "answer": {"ok": true}}).to_string();
+    let (status, body) = h
+        .post(answers, &h.turn_token("acme", &session, None), &reply)
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "forbidden"),
+        "{body}"
+    );
+    let (status, body) = h
+        .post(
+            answers,
+            &h.answer_token("helper", "ada@example.com"),
+            &reply,
+        )
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "not_asking"),
+        "{body}"
+    );
+    let events = h.sse("turn-a", "acme", None).await;
+    assert_eq!(entry_kinds(&events).last(), Some(&"run_ended"));
+    assert!(!events.iter().any(|(_, event, _)| event == "suspended"));
 }
