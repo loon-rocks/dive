@@ -44,18 +44,25 @@ pub struct Verdict {
     pub judge: Judge,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Before {
+    Error(String),
+    Output(Value),
+}
+
 pub struct Answered<'a> {
     pub kind: ArtifactKind,
     pub success: &'a str,
     pub input: &'a Value,
     pub answer: &'a str,
-    pub before: Option<&'a Value>,
+    pub before: Option<&'a Before>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Target {
     pub arguments: Value,
-    pub before: Option<Value>,
+    pub before: Option<Before>,
 }
 
 fn shown(value: &Value) -> String {
@@ -77,10 +84,10 @@ fn parsed(answer: &str) -> Value {
     serde_json::from_str(answer).unwrap_or_else(|_| Value::String(answer.to_string()))
 }
 
-fn before(output: &Option<Value>, error: &Option<String>) -> Option<Value> {
+fn before(output: &Option<Value>, error: &Option<String>) -> Option<Before> {
     match (error, output) {
-        (Some(error), _) => Some(json!({"error": error})),
-        (None, Some(output)) => Some(json!({"output": output})),
+        (Some(error), _) => Some(Before::Error(error.clone())),
+        (None, Some(output)) => Some(Before::Output(output.clone())),
         (None, None) => None,
     }
 }
@@ -186,7 +193,7 @@ pub async fn judge(router: &ModelRouter, answered: &Answered<'_>) -> Result<Verd
                 "answer": parsed(answered.answer),
             });
             if let Some(before) = answered.before {
-                state["before"] = before.clone();
+                state["before"] = json!(before);
             }
             let gate = DecideGate {
                 question: DECISION_PROMPT
@@ -206,16 +213,15 @@ pub async fn judge(router: &ModelRouter, answered: &Answered<'_>) -> Result<Verd
         Judge::Judge => {
             let before = answered
                 .before
-                .map(|before| match (before.get("error"), before.get("output")) {
-                    (Some(error), _) => format!(
+                .map(|before| match before {
+                    Before::Error(error) => format!(
                         "\n## Before the edit\nThe same call stopped with this error:\n{}\n",
-                        shown(error)
+                        shown(&json!(error))
                     ),
-                    (None, Some(output)) => format!(
+                    Before::Output(output) => format!(
                         "\n## Before the edit\nThe same call returned:\n{}\n",
                         shown(output)
                     ),
-                    _ => String::new(),
                 })
                 .unwrap_or_default();
             let question = VERDICT_PROMPT
@@ -335,7 +341,7 @@ pub async fn test(
     }];
     let passed = run.passed && verdict.as_ref().is_some_and(|verdict| verdict.passed);
     let reason = verdict.as_ref().and_then(|verdict| verdict.reason.clone());
-    if verdict.as_ref().is_some_and(|verdict| !verdict.passed) {
+    if run.passed && !passed {
         let nodes = at_fault(&network, &case.node, &run.ran);
         let said = reason.clone().unwrap_or_default();
         draft.lock().unwrap().network.fail_last_test(&said, &nodes);
@@ -449,7 +455,7 @@ mod tests {
         assert_eq!(target.arguments["input"], json!({"since": "v1"}));
         assert_eq!(
             target.before,
-            Some(json!({"output": {"summary": "nothing"}}))
+            Some(Before::Output(json!({"summary": "nothing"})))
         );
     }
 
@@ -462,7 +468,7 @@ mod tests {
             target.arguments["input"],
             json!({"url": "https://example.com"})
         );
-        assert_eq!(target.before, Some(json!({"error": "timed out"})));
+        assert_eq!(target.before, Some(Before::Error("timed out".to_string())));
     }
 
     #[test]
@@ -600,7 +606,7 @@ mod tests {
         }
     }
 
-    fn answered<'a>(input: &'a Value, before: Option<&'a Value>) -> Answered<'a> {
+    fn answered<'a>(input: &'a Value, before: Option<&'a Before>) -> Answered<'a> {
         Answered {
             kind: ArtifactKind::Plan,
             success: "Lists every change since v1",
@@ -616,7 +622,7 @@ mod tests {
         let decider = Arc::new(Likely(0.2, Mutex::new(Vec::new())));
         let router = router(chat.clone(), Some(decider.clone()));
         let input = json!({"since": "v1"});
-        let before = json!({"output": {"summary": "nothing"}});
+        let before = Before::Output(json!({"summary": "nothing"}));
         let verdict = judge(&router, &answered(&input, Some(&before)))
             .await
             .unwrap();
@@ -632,7 +638,10 @@ mod tests {
             json!("Lists every change since v1")
         );
         assert_eq!(asked[0].state["answer"], json!({"summary": "two changes"}));
-        assert_eq!(asked[0].state["before"], before);
+        assert_eq!(
+            asked[0].state["before"],
+            json!({"output": {"summary": "nothing"}})
+        );
     }
 
     #[tokio::test]
@@ -645,7 +654,7 @@ mod tests {
         ));
         let router = router(chat.clone(), None);
         let input = json!({"since": "v1"});
-        let before = json!({"error": "timed out"});
+        let before = Before::Error("timed out".to_string());
         let verdict = judge(&router, &answered(&input, Some(&before)))
             .await
             .unwrap();

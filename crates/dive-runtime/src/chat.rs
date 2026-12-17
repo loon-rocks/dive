@@ -506,6 +506,40 @@ impl ChatSession {
         acted.map(|acted| acted.result).map_err(anyhow::Error::msg)
     }
 
+    async fn start_writer(
+        &self,
+        meta: &SessionMeta,
+        run: &dive_core::run::Run,
+        input: Value,
+        cancel: Option<CancelHandle>,
+    ) -> std::result::Result<RunWriter, StartError> {
+        let start = StartRun {
+            run_id: run.id.to_string(),
+            session: meta.id.clone(),
+            kind: SessionKind::Chat,
+            holder: crate::writer::holder().to_string(),
+            token_expires_at: None,
+            resumable: false,
+            token: None,
+            started: RunStarted {
+                input,
+                identity: self.origin.identity().clone(),
+                trace_id: run.trace.as_ref().map(|trace| trace.trace_id.clone()),
+                plan: None,
+                synthetic: false,
+                catalog: None,
+            },
+        };
+        RunWriter::start_with(
+            self.store.clone(),
+            start,
+            cancel,
+            crate::writer::Batching::IMMEDIATE,
+            self.lease_timing,
+        )
+        .await
+    }
+
     async fn log_calls(
         &mut self,
         run: &dive_core::run::Run,
@@ -541,32 +575,7 @@ impl ChatSession {
                 },
             ));
         }
-        let start = StartRun {
-            run_id: run.id.to_string(),
-            session: meta.id.clone(),
-            kind: SessionKind::Chat,
-            holder: crate::writer::holder().to_string(),
-            token_expires_at: None,
-            resumable: false,
-            token: None,
-            started: RunStarted {
-                input: Value::Null,
-                identity: self.origin.identity().clone(),
-                trace_id: run.trace.as_ref().map(|trace| trace.trace_id.clone()),
-                plan: None,
-                synthetic: false,
-                catalog: None,
-            },
-        };
-        let writer = match RunWriter::start_with(
-            self.store.clone(),
-            start,
-            None,
-            crate::writer::Batching::IMMEDIATE,
-            self.lease_timing,
-        )
-        .await
-        {
+        let writer = match self.start_writer(meta, run, Value::Null, None).await {
             Ok(writer) => writer,
             Err(StartError::Busy { active_run }) => {
                 return Err(SessionBusy {
@@ -678,33 +687,12 @@ impl ChatSession {
         let mut persist_error = None;
         let writer = match &self.session {
             Some(meta) => {
-                let start = StartRun {
-                    run_id: run.id.to_string(),
-                    session: meta.id.clone(),
-                    kind: SessionKind::Chat,
-                    holder: crate::writer::holder().to_string(),
-                    token_expires_at: None,
-                    resumable: false,
-                    token: None,
-                    started: RunStarted {
-                        input: message
-                            .map(|message| Value::String(message.to_string()))
-                            .unwrap_or(Value::Null),
-                        identity: self.origin.identity().clone(),
-                        trace_id: run.trace.as_ref().map(|trace| trace.trace_id.clone()),
-                        plan: None,
-                        synthetic: false,
-                        catalog: None,
-                    },
-                };
-                let started = RunWriter::start_with(
-                    self.store.clone(),
-                    start,
-                    self.cancel.clone(),
-                    crate::writer::Batching::IMMEDIATE,
-                    self.lease_timing,
-                )
-                .await;
+                let input = message
+                    .map(|message| Value::String(message.to_string()))
+                    .unwrap_or(Value::Null);
+                let started = self
+                    .start_writer(meta, &run, input, self.cancel.clone())
+                    .await;
                 match started {
                     Ok(writer) => Some(writer),
                     Err(StartError::Busy { active_run }) => {
