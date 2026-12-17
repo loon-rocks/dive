@@ -3,7 +3,7 @@ use dive_core::store::{
     EntryBody, EntryHook, FenceError, Lease, NewEntry, RunEnded, StartError, StartRun, Store,
     LEASE_RENEW_EVERY, LEASE_SELF_STOP_AFTER, RUN_AUTHOR,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -53,6 +53,17 @@ pub fn holder() -> &'static str {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "lost connection to the shared store ({reason}); the run was stopped after entry {last_seq}"
+)]
+pub struct StoreLost {
+    pub run: String,
+    pub session: String,
+    pub last_seq: u64,
+    pub reason: String,
+}
+
 enum End {
     Ended(RunEnded),
     Requeued(String),
@@ -67,7 +78,10 @@ enum Op {
 
 struct Shared {
     run: String,
+    session: String,
     stopped: AtomicBool,
+    written: AtomicU64,
+    lost: Mutex<Option<String>>,
     next: Mutex<u64>,
     tx: mpsc::UnboundedSender<Op>,
     cancel: Option<CancelHandle>,
@@ -93,10 +107,25 @@ impl Shared {
     fn stop(&self, why: &str) {
         if !self.stopped.swap(true, Ordering::SeqCst) {
             tracing::warn!(run = %self.run, "stopping the run: {why}");
+            *self.lost.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.to_string());
             if let Some(cancel) = &self.cancel {
                 cancel.cancel();
             }
         }
+    }
+
+    fn lost(&self) -> Option<StoreLost> {
+        let reason = self
+            .lost
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        Some(StoreLost {
+            run: self.run.clone(),
+            session: self.session.clone(),
+            last_seq: self.written.load(Ordering::SeqCst),
+            reason,
+        })
     }
 
     fn cancel_seen(&self, by: Option<String>) {
@@ -174,7 +203,10 @@ impl RunWriter {
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             run: lease.run.clone(),
+            session: lease.session.clone(),
             stopped: AtomicBool::new(false),
+            written: AtomicU64::new(lease.next_seq.saturating_sub(1)),
+            lost: Mutex::new(None),
             next: Mutex::new(lease.next_seq),
             tx,
             cancel,
@@ -206,6 +238,10 @@ impl RunWriter {
 
     pub fn stopped(&self) -> bool {
         self.shared.stopped.load(Ordering::SeqCst)
+    }
+
+    pub fn lost(&self) -> Option<StoreLost> {
+        self.shared.lost()
     }
 
     pub fn cancel_requested(&self) -> bool {
@@ -296,7 +332,11 @@ async fn flush(
                     continue;
                 }
                 match store.append(&lease, &batch).await {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if let Some(last) = batch.last() {
+                            shared.written.fetch_max(last.seq, Ordering::SeqCst);
+                        }
+                    }
                     Err(FenceError::LeaseLost) => shared.stop("its lease was lost"),
                     Err(FenceError::Store(e)) => {
                         shared.stop(&format!("an append failed: {e}"));
@@ -368,7 +408,7 @@ async fn renew(store: Arc<dyn Store>, lease: Lease, shared: Arc<Shared>, timing:
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use async_trait::async_trait;
     use dive_core::run::Identity;
@@ -463,13 +503,32 @@ mod tests {
         );
     }
 
-    struct Unreachable {
+    pub(crate) struct Flaky {
         inner: MemoryStore,
         cut: AtomicBool,
+        appends_left: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Flaky {
+        pub(crate) fn new() -> Self {
+            Self::refusing_after(usize::MAX)
+        }
+
+        pub(crate) fn refusing_after(appends: usize) -> Self {
+            Self {
+                inner: MemoryStore::new(),
+                cut: AtomicBool::new(false),
+                appends_left: std::sync::atomic::AtomicUsize::new(appends),
+            }
+        }
+
+        fn refusing(&self) -> bool {
+            self.appends_left.load(Ordering::SeqCst) == 0
+        }
     }
 
     #[async_trait]
-    impl Store for Unreachable {
+    impl Store for Flaky {
         async fn create_session(&self, new: NewSession) -> Result<SessionMeta, StoreError> {
             self.inner.create_session(new).await
         }
@@ -510,11 +569,26 @@ mod tests {
             if self.cut.load(Ordering::SeqCst) {
                 return std::future::pending().await;
             }
+            let spent =
+                self.appends_left
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        if left == usize::MAX {
+                            Some(left)
+                        } else {
+                            left.checked_sub(1)
+                        }
+                    });
+            if spent.is_err() {
+                return Err(FenceError::LeaseLost);
+            }
             self.inner.append(lease, entries).await
         }
         async fn renew(&self, lease: &Lease) -> Result<Renewal, FenceError> {
             if self.cut.load(Ordering::SeqCst) {
                 return std::future::pending().await;
+            }
+            if self.refusing() {
+                return Err(FenceError::LeaseLost);
             }
             self.inner.renew(lease).await
         }
@@ -584,10 +658,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_writer_cut_off_from_the_store_stops_its_run_within_25_seconds_and_writes_nothing_more(
     ) {
-        let store = Arc::new(Unreachable {
-            inner: MemoryStore::new(),
-            cut: AtomicBool::new(false),
-        });
+        let store = Arc::new(Flaky::new());
         let id = session(store.as_ref()).await;
         let cancel = CancelHandle::new();
         let writer = RunWriter::start(store.clone(), starting("r1", &id), Some(cancel.clone()))
@@ -604,6 +675,11 @@ mod tests {
         }
         assert!(started.elapsed() <= LEASE_SELF_STOP_AFTER + Duration::from_secs(1));
         assert!(writer.stopped());
+        let lost = writer
+            .lost()
+            .expect("the writer records that it lost the store");
+        assert_eq!(lost.last_seq, 2);
+        assert_eq!(lost.reason, "no renewal succeeded in time");
         store.cut.store(false, Ordering::SeqCst);
         assert_eq!(
             writer.push(NewEntry::message("chat", ChatMessage::user("after"))),
@@ -668,6 +744,7 @@ mod tests {
         settle().await;
         assert!(cancel.is_cancelled());
         assert!(writer.cancel_requested());
+        assert_eq!(writer.lost(), None);
         writer
             .finish(RunEnded::new(RunStatus::Cancelled))
             .await
@@ -679,5 +756,40 @@ mod tests {
             &entries[1].body,
             EntryBody::CancelRequested { by } if by == "grace"
         ));
+    }
+
+    #[tokio::test]
+    async fn a_refused_append_stops_the_run_and_names_the_last_entry_that_was_written() {
+        let store = Arc::new(Flaky::refusing_after(1));
+        let id = session(store.as_ref()).await;
+        let cancel = CancelHandle::new();
+        let writer = RunWriter::start(store.clone(), starting("r1", &id), Some(cancel.clone()))
+            .await
+            .unwrap();
+        assert_eq!(writer.lost(), None);
+        writer.push(NewEntry::message("user", ChatMessage::user("kept")));
+        settle().await;
+        writer.push(NewEntry::message("chat", ChatMessage::user("refused")));
+        for _ in 0..100 {
+            if cancel.is_cancelled() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(cancel.is_cancelled());
+        let lost = writer
+            .lost()
+            .expect("the writer records that it lost the store");
+        assert_eq!(
+            lost,
+            StoreLost {
+                run: "r1".to_string(),
+                session: id.clone(),
+                last_seq: 2,
+                reason: "its lease was lost".to_string(),
+            }
+        );
+        let written = store.load_entries(&id, None).await.unwrap();
+        assert_eq!(written.last().unwrap().seq, lost.last_seq);
     }
 }

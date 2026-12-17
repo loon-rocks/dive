@@ -1,6 +1,6 @@
 use crate::cancel::CancelHandle;
 use crate::runtime::{PipelineHooks, Runtime};
-use crate::writer::RunWriter;
+use crate::writer::{RunWriter, StoreLost};
 use dive_core::packs::Origin;
 use dive_core::pipeline::doc::{apply_schema_defaults, validate_input, PlanDoc};
 use dive_core::pipeline::{
@@ -126,6 +126,7 @@ pub struct RunControl {
     interrupted: Arc<AtomicBool>,
     cancelled_by: Arc<std::sync::Mutex<Option<String>>>,
     forced: tokio_util::sync::CancellationToken,
+    lost: Arc<OnceLock<StoreLost>>,
 }
 
 impl RunControl {
@@ -153,6 +154,10 @@ impl RunControl {
             .unwrap_or_else(|error| error.into_inner())
             .get_or_insert_with(|| by.to_string());
         self.cancel.cancel();
+    }
+
+    pub fn store_lost(&self) -> Option<StoreLost> {
+        self.lost.get().cloned()
     }
 
     fn cancelled_by(&self) -> Option<String> {
@@ -355,6 +360,11 @@ async fn execute(
             _ = control.forced.cancelled() => None,
             _ = asked.cancelled() => None,
         };
+        if let Some(lost) = writer.lost() {
+            tracing::warn!(run = %run.id, last_seq = lost.last_seq, "the plan run lost the store: {}", lost.reason);
+            let _ = control.lost.set(lost);
+            return RunStatus::Interrupted;
+        }
         let mut cancelled = writer.cancel_requested();
         if !cancelled {
             if let Some(by) = control.cancelled_by() {
@@ -993,6 +1003,99 @@ mod tests {
         .collect()
         .await;
         assert_eq!(rest, vec![all[2].seq, all[3].seq]);
+    }
+
+    fn two_step_runtime(root: &std::path::Path) -> Arc<Runtime> {
+        let tools = root.join("tools");
+        let plans = root.join("plans");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::create_dir_all(&plans).unwrap();
+        std::fs::write(
+            tools.join("stamp.yaml"),
+            "version: 1\nname: stamp\ndescription: Stamps.\nkind: exec\ncommand: bash\nargs: [\"-c\", \"echo '{}'\"]\ninput_schema: {type: object}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plans.join("stamps.yaml"),
+            "version: 2\nidentifier: stamps\nname: Stamps\ndescription: Two stamps.\nsteps:\n- id: a\n  tool_name: user__stamp\n  input: {}\n- id: b\n  tool_name: user__stamp\n  input: {}\nfinish:\n  output:\n    done: '{{b}}'\n",
+        )
+        .unwrap();
+        let mut config = dive_config::Config::default();
+        config.tools.paths = vec![tools];
+        config.plans.paths = vec![plans];
+        let options = crate::runtime::RuntimeOptions {
+            storage_backend: Some("memory".to_string()),
+            ..Default::default()
+        };
+        Arc::new(
+            Runtime::with_packs(config, crate::packs::InstalledPacks::default(), options)
+                .unwrap()
+                .on_workspace(&crate::runtime::Workspace::new(root)),
+        )
+    }
+
+    fn stamps() -> StartPlan {
+        StartPlan {
+            plan: "stamps".to_string(),
+            input: serde_json::json!({}),
+            title: None,
+            run_id: uuid::Uuid::new_v4().to_string(),
+            identity: identity(),
+            token: None,
+            resumable: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plan_run_whose_store_refuses_its_writes_reports_the_store_lost_not_a_cancel() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = two_step_runtime(root.path());
+        let store: Arc<dyn Store> = Arc::new(crate::writer::tests::Flaky::refusing_after(1));
+        let control = RunControl::new();
+        let started = start_plan(
+            &runtime,
+            &store,
+            stamps(),
+            control.clone(),
+            Arc::new(dive_core::NullSink),
+        )
+        .await
+        .unwrap();
+        assert_eq!(control.store_lost(), None);
+        let status = started.execution.await;
+        assert_eq!(status, RunStatus::Interrupted);
+        let lost = control
+            .store_lost()
+            .expect("the control reports the lost store");
+        assert_eq!(lost.run, started.run_id);
+        assert_eq!(lost.session, started.session_id);
+        let entries = store.load_entries(&started.session_id, None).await.unwrap();
+        assert_eq!(lost.last_seq, entries.last().unwrap().seq);
+        assert!(entries
+            .iter()
+            .all(|entry| !matches!(entry.body, EntryBody::CancelRequested { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_plan_run_still_ends_cancelled_with_no_store_lost() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = two_step_runtime(root.path());
+        let store: Arc<dyn Store> = Arc::new(crate::writer::tests::Flaky::new());
+        let control = RunControl::new();
+        let started = start_plan(
+            &runtime,
+            &store,
+            stamps(),
+            control.clone(),
+            Arc::new(dive_core::NullSink),
+        )
+        .await
+        .unwrap();
+        control.cancel("ada");
+        assert_eq!(started.execution.await, RunStatus::Cancelled);
+        assert_eq!(control.store_lost(), None);
+        let run = store.get_run(&started.run_id).await.unwrap().unwrap();
+        assert_eq!(run.status, RunStatus::Cancelled);
     }
 
     #[test]
