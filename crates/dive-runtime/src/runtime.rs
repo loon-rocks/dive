@@ -1024,9 +1024,15 @@ pub fn open_store(
 ) -> Result<Arc<dyn Store>> {
     match storage_backend(config, options)? {
         dive_config::StorageBackend::Memory => Ok(Arc::new(MemoryStore::new())),
-        dive_config::StorageBackend::Postgres => Ok(Arc::new(
-            dive_store::PgStore::open(&postgres_settings(config)?).map_err(anyhow::Error::msg)?,
-        )),
+        dive_config::StorageBackend::Postgres => {
+            if options.mode != Mode::Serve {
+                shared_identity(&config.identity)?;
+            }
+            Ok(Arc::new(
+                dive_store::PgStore::open(&postgres_settings(config)?)
+                    .map_err(anyhow::Error::msg)?,
+            ))
+        }
         dive_config::StorageBackend::File => {
             let root = dive_config::expand_tilde(&config.settings.data_dir);
             let store = FileStore::open_as(&root, identity).map_err(anyhow::Error::msg)?;
@@ -1051,6 +1057,30 @@ pub fn open_files(
         config,
         storage_backend(config, options)?,
     ))
+}
+
+pub fn shared_identity(identity: &dive_config::IdentityConfig) -> Result<()> {
+    let set = |value: &Option<String>| {
+        value
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+    };
+    let missing: Vec<&str> = [("user", &identity.user), ("tenant", &identity.tenant)]
+        .into_iter()
+        .filter(|(_, value)| !set(value))
+        .map(|(name, _)| name)
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let keys = missing
+        .iter()
+        .map(|name| format!("[identity].{name}"))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    anyhow::bail!(
+        "a shared Postgres store needs {keys} set in config, so every session records whose it is"
+    )
 }
 
 pub fn postgres_settings(config: &dive_config::Config) -> Result<dive_store::PgSettings> {
@@ -1418,6 +1448,64 @@ pub struct RuntimeOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn on_postgres(identity: dive_config::IdentityConfig) -> dive_config::Config {
+        let mut config = dive_config::Config::default();
+        config.storage.backend = dive_config::StorageBackend::Postgres;
+        config.storage.url = Some("postgres://localhost:1/dive".to_string());
+        config.identity = identity;
+        config
+    }
+
+    #[tokio::test]
+    async fn a_local_process_on_postgres_must_name_its_user_and_tenant() {
+        let local = RuntimeOptions::default();
+        let error = open_store(
+            &on_postgres(Default::default()),
+            &local,
+            &Default::default(),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            error.contains("[identity].user and [identity].tenant"),
+            "{error}"
+        );
+        let blank = dive_config::IdentityConfig {
+            user: Some("you@example.com".to_string()),
+            tenant: Some("  ".to_string()),
+            ..Default::default()
+        };
+        let error = open_store(&on_postgres(blank), &local, &Default::default())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("[identity].tenant") && !error.contains("[identity].user"),
+            "{error}"
+        );
+        let named = dive_config::IdentityConfig {
+            user: Some("you@example.com".to_string()),
+            tenant: Some("acme".to_string()),
+            ..Default::default()
+        };
+        assert!(open_store(&on_postgres(named), &local, &Default::default()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn serve_takes_the_user_and_tenant_from_each_request_so_it_needs_neither() {
+        let serve = RuntimeOptions {
+            mode: Mode::Serve,
+            ..RuntimeOptions::default()
+        };
+        assert!(open_store(
+            &on_postgres(Default::default()),
+            &serve,
+            &Default::default()
+        )
+        .is_ok());
+    }
 
     #[test]
     fn the_session_date_holds_for_the_whole_day_so_reopened_threads_keep_their_prompt_cache() {

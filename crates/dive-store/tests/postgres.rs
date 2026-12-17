@@ -270,3 +270,85 @@ async fn missing_grants_names_each_privilege_the_role_lacks() {
         vec![("sessions", "DELETE"), ("entries", "INSERT")]
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_with_the_documented_grants_runs_a_session_and_its_delete_takes_the_runs_and_entries(
+) {
+    let Some((settings, store)) = migrated().await else {
+        return;
+    };
+    let schema = settings.schema.clone().unwrap();
+    let role = format!("r_{}", uuid::Uuid::new_v4().simple());
+    let admin = sqlx::PgPool::connect(&settings.url).await.unwrap();
+    let mut setup = vec![
+        format!("create role {role} nologin"),
+        format!("grant {role} to current_user"),
+        format!("grant usage on schema {schema} to {role}"),
+        format!("grant select on {schema}._sqlx_migrations to {role}"),
+    ];
+    for (table, privileges) in dive_store::SESSION_GRANTS {
+        setup.push(format!(
+            "grant {} on {schema}.{table} to {role}",
+            privileges.join(", ")
+        ));
+    }
+    for statement in setup {
+        sqlx::query(&statement).execute(&admin).await.unwrap();
+    }
+    let separator = if settings.url.contains('?') { '&' } else { '?' };
+    let restricted = PgStore::open(&PgSettings {
+        url: format!("{}{separator}options=-c%20role%3D{role}", settings.url),
+        ..settings.clone()
+    })
+    .unwrap();
+    let outcome = async {
+        assert!(restricted.missing_grants().await?.grants.is_empty());
+        let id = session(&restricted).await;
+        let mut lease = restricted
+            .start_run(start("r1", &id, "laptop", SessionKind::Chat))
+            .await
+            .unwrap();
+        let entry = dive_core::store::NewEntry::message(
+            "user",
+            dive_llm::types::ChatMessage::user("hello"),
+        )
+        .into_entry(lease.next_seq, &lease.run, 0);
+        lease.next_seq += 1;
+        restricted.append(&lease, &[entry]).await.unwrap();
+        restricted.renew(&lease).await.unwrap();
+        restricted
+            .end_run(&lease, dive_core::store::RunEnded::completed(None))
+            .await
+            .unwrap();
+        assert!(restricted.delete_session(&id).await?);
+        Ok::<String, dive_core::StoreError>(id)
+    }
+    .await;
+    drop(restricted);
+    let id = outcome.unwrap();
+    let mut left = Vec::new();
+    for table in ["sessions", "runs", "entries", "spans"] {
+        let column = if table == "sessions" {
+            "id"
+        } else {
+            "session_id"
+        };
+        let count: i64 = sqlx::query_scalar(&format!(
+            "select count(*) from {schema}.{table} where {column} = $1"
+        ))
+        .bind(&id)
+        .fetch_one(&admin)
+        .await
+        .unwrap();
+        left.push((table, count));
+    }
+    for statement in [format!("drop owned by {role}"), format!("drop role {role}")] {
+        let _ = sqlx::query(&statement).execute(&admin).await;
+    }
+    admin.close().await;
+    drop(store);
+    assert_eq!(
+        left,
+        vec![("sessions", 0), ("runs", 0), ("entries", 0), ("spans", 0)]
+    );
+}
