@@ -6,7 +6,7 @@ playground: "none"
 keywords: ["dive serve token"]
 ---
 
-Prints a token with a fresh `jti` that expires in an hour, for `dive serve --dev-key`. Pass `--plan` for a token that starts a run of that plan, or `--scope` for one that reads and cancels runs.
+Prints a token with a fresh `jti` that expires in an hour, for `dive serve --dev-key`. Pass `--plan` for a token that starts a run of that plan, `--session` for one that runs a chat turn in that conversation, or `--scope` for one that reads and cancels runs.
 
 ## Options
 
@@ -14,6 +14,12 @@ Prints a token with a fresh `jti` that expires in an hour, for `dive serve --dev
   The plan the token may start
 
   Format: `PLAN`.
+</ParamField>
+
+<ParamField query="--session" type="string">
+  The conversation the token may run a chat turn in
+
+  Format: `SESSION`.
 </ParamField>
 
 <ParamField query="--tenant" type="string" required>
@@ -63,6 +69,10 @@ dive serve token --plan triage --tenant acme --sub ada@example.com
 ```
 
 ```bash Example 2
+dive serve token --session a91e04c2b7d1 --tenant acme --sub ada@example.com
+```
+
+```bash Example 3
 dive serve token --scope "runs:read runs:cancel" --tenant acme --sub ada@example.com
 ```
 

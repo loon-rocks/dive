@@ -1,0 +1,146 @@
+---
+title: "Chat over the OpenAI API"
+description: "dive serve answers OpenAI Responses requests: your app lists the deployment's agents as models, opens a conversation and streams each turn."
+keywords: ["chat", "openai", "responses", "conversations", "models", "sse", "openai-go", "turn_in_progress"]
+---
+
+`dive serve` speaks enough of OpenAI's API that an OpenAI client library chats with your agents when you change only its base URL and API key. Each agent the deployment serves is a model, a conversation is a chat [session](/reference/data-directory#sessions-and-runs), and each turn is a run on that session. Use Responses; Chat Completions isn't served.
+
+| Method and path | Does | Token |
+| --- | --- | --- |
+| `GET /v1/models` | Lists the agents you can chat with | `models:read` |
+| `POST /v1/conversations` | Starts a conversation for the token's tenant and user | `conversations:write` |
+| `POST /v1/responses` | Runs one turn in a conversation, streamed or not | A `session` claim naming the conversation, and an unused `jti` |
+
+## Models
+
+```json
+{
+  "object": "list",
+  "data": [
+    { "id": "support", "object": "model", "created": 0, "owned_by": "app", "description": "Answers questions about orders." }
+  ]
+}
+```
+
+The models are the agents in the project's `.dive/agents/`, the agents of installed packs except a pack's private ones, and the token's tenant's own agents from its [catalog](/serve/catalog), which carry `catalog_version` and `owned_by: "tenant"`. Built-in agents aren't served. `owned_by` is otherwise `[identity].deployment`. With `DIVE_SERVE_DOCS` set, the server's `/openapi.json` lists them as the values of the Responses request's `model`.
+
+## Conversations
+
+```http
+POST /v1/conversations
+Authorization: Bearer <token with conversations:write>
+
+{ "metadata": { "topic": "orders" } }
+```
+
+```json
+{ "id": "a91e04c2b7d1", "object": "conversation", "created_at": 1762880531, "metadata": { "topic": "orders" } }
+```
+
+The conversation's `id` is the session's id. The session is stamped with the token's `tenant` and `sub`. `metadata` is returned as sent but not stored. A conversation starts empty: a request with `items` is refused with `bad_request`, so send the first message as the first turn.
+
+## Turns
+
+```http
+POST /v1/responses
+Authorization: Bearer <turn token>
+Content-Type: application/json
+
+{ "model": "support", "conversation": "a91e04c2b7d1", "input": "Where is order 7?", "stream": true }
+```
+
+- **`conversation`** names the conversation, as its id or as `{ "id": … }`. It must equal the token's `session` claim, and the conversation must belong to the token's `tenant`.
+- **`model`** names the agent that takes the turn. A conversation can move between agents: each turn starts with the agent it names, and a [handoff](/agents/guides/multi-agent-networks) during the turn passes it on as it does in `dive chat`.
+- **`input`** is a string, or a list of user messages whose `content` is a string or `input_text` parts. Several messages are joined into one. Other roles, item types and parts such as images are refused with `bad_request`; the conversation already holds everything before this message.
+- **`stream`** turns on server-sent events. Without it, the request waits for the turn to end and returns the Response.
+- Other Responses fields, such as `instructions`, `tools` or `temperature`, are ignored: the agent's file decides them.
+
+The Response's `id` is the run's id, which is the token's `jti`, so `GET /v1/runs/{id}` and `GET /v1/runs/{id}/entries` work on it. Its `output` holds the turn's conversation entries after the user's message: each assistant reply is a `message` item, each tool call a `function_call` item, and each tool result a `function_call_output` item, in the order they happened. Dive has already run the tools, so a client doesn't run them or send results back. `usage` counts the turn's model calls.
+
+```json
+{
+  "id": "turn-7f3c",
+  "object": "response",
+  "created_at": 1762880533,
+  "status": "completed",
+  "model": "support",
+  "output": [
+    { "id": "fc_turn-7f3c_0", "type": "function_call", "status": "completed", "call_id": "toolu_01", "name": "orders__tool__lookup", "arguments": "{\"order\":7}" },
+    { "id": "fco_turn-7f3c_1", "type": "function_call_output", "status": "completed", "call_id": "toolu_01", "output": "{\"status\":\"shipped\"}" },
+    { "id": "msg_turn-7f3c_2", "type": "message", "status": "completed", "role": "assistant", "content": [{ "type": "output_text", "text": "Order 7 shipped on Monday.", "annotations": [] }] }
+  ],
+  "error": null,
+  "usage": { "input_tokens": 1830, "input_tokens_details": { "cached_tokens": 0 }, "output_tokens": 42, "output_tokens_details": { "reasoning_tokens": 0 }, "total_tokens": 1872 },
+  "conversation": { "id": "a91e04c2b7d1" }
+}
+```
+
+`status` is `completed`, `failed` or `cancelled`. A failed turn returns 200 with `status: "failed"` and `error.message` saying why.
+
+## Streaming
+
+With `stream: true`, the process running the turn sends Responses events as the turn goes, each with a `sequence_number`:
+
+1. `response.created` and `response.in_progress`, with the Response so far.
+2. For each reply: `response.output_item.added` and `response.content_part.added`, a `response.output_text.delta` per piece of text as the model writes it, then `response.output_text.done`, `response.content_part.done` and `response.output_item.done`.
+3. For each tool call: `response.output_item.added`, `response.function_call_arguments.done` and `response.output_item.done`; then its result as a `function_call_output` item, added and done.
+4. `response.completed`, or `response.failed` for a turn that failed or was cancelled, with the whole Response. The stream then closes.
+
+Handoffs, subagent calls and plan steps have no OpenAI equivalent. They go out as extra events that OpenAI clients ignore:
+
+| Event | Data |
+| --- | --- |
+| `dive.handoff` | `from`, `to`, and `transfer_back` when an agent handed the conversation back |
+| `dive.subagent.started` | `agent`, `caller`, `input` |
+| `dive.subagent.finished` | `agent`, `output`, `is_error` |
+| `dive.plan_step.started` | `path`, `tool`, `input`, for a step of a plan a tool call runs |
+| `dive.plan_step.finished` | `path`, `tool`, `output`, `is_error` |
+
+The turn keeps running when the client disconnects. A Responses stream can't be resumed: to watch a turn after a disconnect, follow `GET /v1/runs/{id}/entries`, which replays its entries with `Last-Event-ID` like a plan run's, with model text as `delta` events.
+
+## Turn tokens
+
+Sign a token per turn, like a [start token](/serve/run-tokens) but with a `session` claim instead of `plan`:
+
+```json
+{
+  "iss": "https://app.example.com",
+  "aud": "dive",
+  "sub": "ada@example.com",
+  "tenant": "acme",
+  "session": "a91e04c2b7d1",
+  "jti": "turn-7f3c",
+  "iat": 1762880531,
+  "exp": 1762880831
+}
+```
+
+The `jti` becomes the run's id. A `jti` that already started a run gets `409 idempotency_violation` naming that run and its session, so retrying a turn whose response you didn't see is safe. The turn's [`http` tools](/tools/guides/call-your-app) send this token as their bearer token.
+
+## One turn at a time
+
+A conversation runs one turn at a time, across every replica sharing the store. A turn sent while another runs gets `409 turn_in_progress`, with the running turn's `run_id` and `session_id`. Wait for it to end, or cancel it with `POST /v1/runs/{run}/cancel`.
+
+A turn that fails or is cancelled stays in the session's log, but its messages never reach a later turn's model: the next turn sees only completed turns.
+
+## Limits, stopping and crashes
+
+- **Limits.** A running turn counts against `[serve].max_runs` and `max_runs_per_tenant` like a plan run, and a turn over either limit gets `429 at_capacity`.
+- **Stopping.** On SIGTERM, a turn in progress keeps going, and the process waits for it within `[serve].shutdown_grace_secs`. A turn still running 2 seconds before the grace period ends is stopped and ends `failed`. New turns get `503 shutting_down`.
+- **Crashes.** A turn whose process stopped ends `failed` when its lease expires, within 40 seconds, and the conversation takes turns again. A turn is never resumed: retry it with a new token.
+
+## Try it locally
+
+With `dive serve --dev-key` running as in [Try it locally](/serve/overview#try-it-locally), and an agent in `.dive/agents/support.yaml`:
+
+```bash
+TOKEN=$(dive serve token --tenant acme --sub ada@example.com --scope "models:read conversations:write runs:read")
+CONVERSATION=$(curl -s http://127.0.0.1:8080/v1/conversations -H "Authorization: Bearer $TOKEN" -d '{}' | jq -r .id)
+TURN=$(dive serve token --session "$CONVERSATION" --tenant acme --sub ada@example.com)
+curl -N http://127.0.0.1:8080/v1/responses \
+  -H "Authorization: Bearer $TURN" -H "Content-Type: application/json" \
+  -d "{\"model\": \"support\", \"conversation\": \"$CONVERSATION\", \"input\": \"Hello\", \"stream\": true}"
+```
+
+An OpenAI library does the same with its base URL set to `http://127.0.0.1:8080/v1` and the token as its API key. Since each turn needs a fresh token naming its conversation, set the key per request.

@@ -183,6 +183,7 @@
               "serve/run-tokens",
               "serve/postgres",
               "serve/catalog",
+              "serve/chat",
               "serve/api"
             ]
           },

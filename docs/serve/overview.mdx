@@ -1,10 +1,10 @@
 ---
 title: "Run plans over HTTP"
-description: "dive serve runs Dive as an HTTP service: your app starts plan runs, watches their entries and cancels them."
+description: "dive serve runs Dive as an HTTP service: your app starts plan runs, watches their entries and cancels them, and chats with agents over the OpenAI API."
 keywords: ["dive serve", "http", "api", "service", "sse", "run token"]
 ---
 
-`dive serve` serves the plans in a project's `.dive/` over HTTP. Your app's backend starts a plan run with one request and gets the run's id back at once. The run keeps going after the request ends. Any client with a token for the run's tenant can then read the run, watch its entries as they're written, or cancel it.
+`dive serve` serves the plans in a project's `.dive/` over HTTP. Your app's backend starts a plan run with one request and gets the run's id back at once. The run keeps going after the request ends. Any client with a token for the run's tenant can then read the run, watch its entries as they're written, or cancel it. The same server lets an OpenAI client chat with the project's agents; see [Chat](/serve/chat).
 
 Every request carries a run token: a JWT your app signs with its private key. Dive holds only the public key. See [Run tokens](/serve/run-tokens).
 
@@ -61,9 +61,9 @@ Every request carries a run token: a JWT your app signs with its private key. Di
 - **Sessions and runs.** Each start creates a new plan [session](/reference/data-directory#sessions-and-runs) holding one run, stamped with the token's `tenant` and `sub`. The run's id is the token's `jti`.
 - **Plans you can start.** Plans from the project's plan directories and from installed packs, except a pack's private plans, plus the token's tenant's own plans from its [catalog](/serve/catalog). Built-in plans aren't served.
 - **Asks.** An `ask` step suspends the run: it writes an `ask` entry with the question, sets the run `suspended` and frees its slot under `max_runs`. The user who started the run [answers](/serve/api#answer-a-question) with a fresh run token, and the run continues from its last checkpoint on whichever `dive serve` takes it, with that answer at that step and the new token for its `http` tools. A suspended run waits until it is answered or cancelled; `whenUnanswered` doesn't apply.
-- **Limits.** `[serve].max_runs` caps the runs one process runs at once, and `max_runs_per_tenant` caps one tenant's. A start over either limit gets `429 at_capacity`. At `max_runs`, `/readyz` returns 503 so a load balancer sends starts elsewhere.
+- **Limits.** `[serve].max_runs` caps the runs one process runs at once, chat turns included, and `max_runs_per_tenant` caps one tenant's. A start over either limit gets `429 at_capacity`. At `max_runs`, `/readyz` returns 503 so a load balancer sends starts elsewhere.
 - **Checkpoints.** After each top-level step finishes, the run writes a `checkpoint` entry with the step's result.
-- **Stopping.** On SIGTERM or Ctrl-C, the server stops taking new connections, `/readyz` returns 503, and every running plan run stops before its next tool call and goes back to the queue as `queued`. A run still inside a tool call 2 seconds before `[serve].shutdown_grace_secs` runs out goes back to the queue without waiting for the tool, and the process exits.
+- **Stopping.** On SIGTERM or Ctrl-C, the server stops taking new connections, `/readyz` returns 503, and every running plan run stops before its next tool call and goes back to the queue as `queued`. A [chat turn](/serve/chat#limits-stopping-and-crashes) in progress runs to its end instead. A run still inside a tool call 2 seconds before `[serve].shutdown_grace_secs` runs out goes back to the queue without waiting for the tool, and the process exits.
 - **After a crash.** A run whose process stopped keeps its lease for 30 seconds. `dive serve` checks for expired leases when it starts and every 10 seconds while it runs, and puts those runs back in the queue. A run that loses its process a fourth time ends `failed` instead.
 - **Resuming.** Every `dive serve` sharing the store checks for queued runs when it starts and every 2 seconds, and takes as many as it has room for under `max_runs` and `max_runs_per_tenant`. It continues each one from its last checkpoint with the plan the run started with, not the plan deployed now, and sends its `http` tools the token the run started with. A step that was in progress restarts from its beginning, including a whole `map` step, a called plan or an `agent` step, and its `http` calls carry the same `Idempotency-Key` as the first time. Open streams stay open while a run waits in the queue.
 
@@ -96,6 +96,9 @@ Serve mode needs `[identity].deployment` and `[identity].environment`. Without `
 <CardGroup cols={2}>
   <Card title="Run tokens" icon="key" href="/serve/run-tokens">
     The claims Dive checks and the scopes each endpoint needs.
+  </Card>
+  <Card title="Chat" icon="comments" href="/serve/chat">
+    Chat with the project's agents through an OpenAI client.
   </Card>
   <Card title="API" icon="code" href="/serve/api">
     Every endpoint, the entry stream and the errors.

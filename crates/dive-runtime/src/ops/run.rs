@@ -144,6 +144,10 @@ impl RunControl {
         self.forced.cancel();
     }
 
+    pub fn handle(&self) -> CancelHandle {
+        self.cancel.clone()
+    }
+
     pub fn interrupted(&self) -> bool {
         self.interrupted.load(Ordering::SeqCst)
     }

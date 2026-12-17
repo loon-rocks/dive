@@ -1166,11 +1166,13 @@ pub enum DevCommand {
 pub enum ServeCommand {
     #[command(
         about = "Print a run token signed with the local development key",
-        after_long_help = "Prints a token with a fresh `jti` that expires in an hour, for `dive serve --dev-key`. Pass `--plan` for a token that starts a run of that plan, or `--scope` for one that reads and cancels runs.\n\nExamples:\n  dive serve token --plan triage --tenant acme --sub ada@example.com\n  dive serve token --scope \"runs:read runs:cancel\" --tenant acme --sub ada@example.com"
+        after_long_help = "Prints a token with a fresh `jti` that expires in an hour, for `dive serve --dev-key`. Pass `--plan` for a token that starts a run of that plan, `--session` for one that runs a chat turn in that conversation, or `--scope` for one that reads and cancels runs.\n\nExamples:\n  dive serve token --plan triage --tenant acme --sub ada@example.com\n  dive serve token --session a91e04c2b7d1 --tenant acme --sub ada@example.com\n  dive serve token --scope \"runs:read runs:cancel\" --tenant acme --sub ada@example.com"
     )]
     Token {
         #[arg(long, help = "The plan the token may start")]
         plan: Option<String>,
+        #[arg(long, help = "The conversation the token may run a chat turn in")]
+        session: Option<String>,
         #[arg(long, help = "The tenant the run belongs to")]
         tenant: String,
         #[arg(long, help = "The user the run belongs to")]

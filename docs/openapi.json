@@ -39,6 +39,52 @@
         ],
         "type": "object"
       },
+      "ConversationBody": {
+        "properties": {
+          "created_at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "example": "a91e04c2b7d1",
+            "type": "string"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "object": {
+            "example": "conversation",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "object",
+          "created_at",
+          "metadata"
+        ],
+        "type": "object"
+      },
+      "ConversationRequest": {
+        "properties": {
+          "items": {
+            "items": {
+              "type": "object"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "metadata": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "DefinitionBody": {
         "properties": {
           "author": {
@@ -191,6 +237,64 @@
         ],
         "type": "object"
       },
+      "ModelBody": {
+        "properties": {
+          "catalog_version": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "created": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "example": "support",
+            "type": "string"
+          },
+          "object": {
+            "example": "model",
+            "type": "string"
+          },
+          "owned_by": {
+            "example": "app",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "object",
+          "created",
+          "owned_by",
+          "description"
+        ],
+        "type": "object"
+      },
+      "ModelList": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/ModelBody"
+            },
+            "type": "array"
+          },
+          "object": {
+            "example": "list",
+            "type": "string"
+          }
+        },
+        "required": [
+          "object",
+          "data"
+        ],
+        "type": "object"
+      },
       "PlanBody": {
         "properties": {
           "catalog_version": {
@@ -268,6 +372,85 @@
           "path",
           "prompt",
           "schema"
+        ],
+        "type": "object"
+      },
+      "ResponseBody": {
+        "properties": {
+          "conversation": {
+            "type": "object"
+          },
+          "created_at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "model": {
+            "example": "support",
+            "type": "string"
+          },
+          "object": {
+            "example": "response",
+            "type": "string"
+          },
+          "output": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "status": {
+            "example": "completed",
+            "type": "string"
+          },
+          "usage": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "object",
+          "created_at",
+          "status",
+          "model",
+          "output",
+          "conversation"
+        ],
+        "type": "object"
+      },
+      "ResponseRequest": {
+        "properties": {
+          "conversation": {
+            "type": "object"
+          },
+          "input": {
+            "type": "object"
+          },
+          "model": {
+            "example": "support",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stream": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "input",
+          "conversation"
         ],
         "type": "object"
       },
@@ -481,7 +664,7 @@
     }
   },
   "info": {
-    "description": "Start plan runs, watch their entries and cancel them over HTTP.",
+    "description": "Start plan runs, watch their entries and cancel them over HTTP, and chat with agents through OpenAI-compatible endpoints.",
     "license": {
       "name": "MIT"
     },
@@ -994,6 +1177,120 @@
         ]
       }
     },
+    "/v1/conversations": {
+      "post": {
+        "operationId": "create_conversation",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConversationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConversationBody"
+                }
+              }
+            },
+            "description": "The conversation, a new chat session for the token's tenant and user"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "bad_request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "invalid_token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "forbidden"
+          }
+        },
+        "security": [
+          {
+            "run_token": [
+              "conversations:write"
+            ]
+          }
+        ],
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/v1/models": {
+      "get": {
+        "operationId": "models",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelList"
+                }
+              }
+            },
+            "description": "Every agent you can chat with, as OpenAI models"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "invalid_token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "forbidden"
+          }
+        },
+        "security": [
+          {
+            "run_token": [
+              "models:read"
+            ]
+          }
+        ],
+        "tags": [
+          "chat"
+        ]
+      }
+    },
     "/v1/plans": {
       "get": {
         "operationId": "list",
@@ -1240,6 +1537,116 @@
         ],
         "tags": [
           "runs"
+        ]
+      }
+    },
+    "/v1/responses": {
+      "post": {
+        "operationId": "respond",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResponseRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResponseBody"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The finished turn as an OpenAI Response. With `stream: true`, Responses-shaped server-sent events instead: `response.created`, `response.in_progress`, `response.output_item.added`, `response.content_part.added`, `response.output_text.delta`, `response.output_text.done`, `response.content_part.done`, `response.function_call_arguments.done`, `response.output_item.done`, then `response.completed` or `response.failed`, plus `dive.handoff`, `dive.subagent.started`, `dive.subagent.finished`, `dive.plan_step.started` and `dive.plan_step.finished`."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "bad_request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "invalid_token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "not_found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "turn_in_progress or idempotency_violation"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "at_capacity"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "shutting_down"
+          }
+        },
+        "security": [
+          {
+            "run_token": []
+          }
+        ],
+        "tags": [
+          "chat"
         ]
       }
     },
@@ -1604,6 +2011,10 @@
     {
       "description": "Start, read, watch and cancel plan runs",
       "name": "runs"
+    },
+    {
+      "description": "Chat with the deployment's agents through OpenAI's models, conversations and responses endpoints",
+      "name": "chat"
     },
     {
       "description": "The token's tenant's own plans, agents and tools",
