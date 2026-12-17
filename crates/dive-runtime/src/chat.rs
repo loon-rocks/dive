@@ -499,10 +499,13 @@ impl ChatSession {
         let run = Arc::new(self.origin.open(self.events.clone(), None));
         let acted = run.scope(host.act(action, input)).await;
         self.events.attachment_changed(host.kind(), &host.view());
-        if let Ok(acted) = &acted {
-            self.log_calls(&run, &acted.calls).await?;
-        }
-        self.record_attachments().await?;
+        let logged = match &acted {
+            Ok(acted) => self.log_calls(&run, &acted.calls).await,
+            Err(_) => Ok(()),
+        };
+        let recorded = self.record_attachments().await;
+        logged?;
+        recorded?;
         acted.map(|acted| acted.result).map_err(anyhow::Error::msg)
     }
 
@@ -2063,6 +2066,126 @@ mod tests {
             .act(NETWORK_ATTACHMENT, "publish", json!({}))
             .await
             .is_err());
+    }
+
+    struct Flips(std::sync::atomic::AtomicBool);
+
+    #[async_trait::async_trait]
+    impl AttachmentHost for Flips {
+        fn kind(&self) -> &'static str {
+            NETWORK_ATTACHMENT
+        }
+
+        fn kinds(&self) -> &'static [&'static str] {
+            &[NETWORK_ATTACHMENT]
+        }
+
+        fn sections(&self, _kind: &str) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn tools(
+            &self,
+            catalog: Arc<dyn dive_core::ToolRegistry>,
+        ) -> Arc<dyn dive_core::ToolRegistry> {
+            catalog
+        }
+
+        async fn restore(&self, _history: &[NewEntry]) {}
+
+        fn view(&self) -> Value {
+            json!({})
+        }
+
+        fn record(&self) -> Attachment {
+            let state = if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                "saved"
+            } else {
+                "open"
+            };
+            Attachment::new(NETWORK_ATTACHMENT).with("state", state)
+        }
+
+        async fn act(
+            &self,
+            _action: &str,
+            _input: Value,
+        ) -> std::result::Result<crate::attachment::Acted, String> {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::attachment::Acted {
+                result: json!("saved"),
+                calls: vec![crate::attachment::Called {
+                    name: "workbench__save_network".to_string(),
+                    arguments: json!({}),
+                    result: json!("saved"),
+                }],
+            })
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[tokio::test]
+    async fn an_action_whose_calls_cant_be_logged_still_records_the_attachment_it_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = file_runtime(
+            dir.path(),
+            vec![
+                call(
+                    crate::workbench::artifact::SET_SKETCH,
+                    json!({"restate": {"outcome": "x"}, "nodes": [{"name": "a", "kind": "tool", "job": "j"}]}),
+                ),
+                text("Sketched."),
+            ],
+        );
+        let mut chat = runtime
+            .open_session(
+                SessionOpen {
+                    draft: Some(Start::Tool(None)),
+                    root: Some(dir.path().to_path_buf()),
+                    ..Default::default()
+                },
+                Arc::new(Changes::default()),
+                PipelineHooks::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        chat.send("a tool").await.unwrap();
+        chat.attachments = vec![Arc::new(Flips(std::sync::atomic::AtomicBool::new(false)))];
+        let id = chat.session().unwrap().id.clone();
+        let store = runtime.store().unwrap();
+        store
+            .start_run(StartRun {
+                run_id: "elsewhere".to_string(),
+                session: id.clone(),
+                kind: SessionKind::Chat,
+                holder: "another-process".to_string(),
+                token_expires_at: None,
+                resumable: false,
+                token: None,
+                started: RunStarted {
+                    input: Value::Null,
+                    identity: chat.origin.identity().clone(),
+                    trace_id: None,
+                    plan: None,
+                    synthetic: false,
+                    catalog: None,
+                },
+            })
+            .await
+            .unwrap();
+
+        let acted = chat.act(NETWORK_ATTACHMENT, "save", json!({})).await;
+
+        assert!(acted.is_err());
+        let meta = store.get_session(&id).await.unwrap().unwrap();
+        assert_eq!(
+            meta.attachments,
+            [Attachment::new(NETWORK_ATTACHMENT).with("state", "saved")]
+        );
     }
 
     fn edit_runtime(dir: &std::path::Path, responses: Vec<ChatResponse>) -> Runtime {
