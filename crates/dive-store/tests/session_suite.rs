@@ -60,6 +60,7 @@ macro_rules! on_every_backend {
 
 on_every_backend!(
     sessions_are_created_listed_filtered_paged_and_deleted,
+    a_tenant_s_session_origins_are_distinct_and_newest_first,
     two_concurrent_starts_on_one_session_get_one_lease_and_one_busy,
     a_reused_run_id_is_refused_naming_its_run_and_session,
     a_stale_generation_loses_its_lease_and_nothing_it_sent_lands,

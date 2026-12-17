@@ -1,8 +1,9 @@
 use async_trait::async_trait;
 use dive_core::store::{
     Answer, AnswerOutcome, Attachment, CancelOutcome, Claimed, Entry, FenceError, Lease,
-    NewSession, Page, Question, Reaped, Renewal, RunEnded, RunMeta, SessionFilter, SessionMeta,
-    SessionPage, Span, StartError, StartRun, Store, StoreError, ToolShape,
+    NewSession, Page, Question, Reaped, Renewal, RunEnded, RunMeta, SessionFilter, SessionKind,
+    SessionMeta, SessionOrigin, SessionPage, Span, StartError, StartRun, Store, StoreError,
+    ToolShape,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -75,6 +76,17 @@ impl Store for ScopedStore {
             ..filter.clone()
         };
         self.inner.list_sessions(&scoped, page).await
+    }
+
+    async fn session_origins(
+        &self,
+        tenant: &str,
+        kind: Option<SessionKind>,
+    ) -> Result<Vec<SessionOrigin>, StoreError> {
+        if tenant != self.tenant {
+            return Ok(Vec::new());
+        }
+        self.inner.session_origins(tenant, kind).await
     }
 
     async fn delete_session(&self, id: &str) -> Result<bool, StoreError> {
@@ -217,7 +229,7 @@ impl Store for ScopedStore {
 mod tests {
     use super::*;
     use dive_core::run::Identity;
-    use dive_core::store::{RunStarted, SessionKind};
+    use dive_core::store::RunStarted;
     use dive_store::MemoryStore;
     use serde_json::json;
 
@@ -271,6 +283,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(listed.sessions, std::slice::from_ref(&mine));
+        let origins = acme.session_origins("acme", None).await.unwrap();
+        assert_eq!(
+            origins,
+            [SessionOrigin {
+                deployment: "serve".into(),
+                environment: "production".into(),
+                last_used: mine.updated_at,
+            }]
+        );
+        assert!(acme
+            .session_origins("globex", None)
+            .await
+            .unwrap()
+            .is_empty());
         assert!(acme.get_session(&theirs.id).await.unwrap().is_none());
         assert!(acme
             .load_entries(&theirs.id, None)

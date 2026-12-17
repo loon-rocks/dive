@@ -2,8 +2,8 @@ use crate::session::{self as ops, Clock};
 use dive_core::store::{
     check_batch, messages_in, Answer, AnswerOutcome, Attachment, CancelOutcome, Claimed, Entry,
     FenceError, Lease, NewSession, Page, Question, Reaped, Renewal, RunEnded, RunMeta,
-    SessionFilter, SessionMeta, SessionPage, Span, StartError, StartRun, Store, StoreError,
-    ToolShape,
+    SessionFilter, SessionKind, SessionMeta, SessionOrigin, SessionPage, Span, StartError,
+    StartRun, Store, StoreError, ToolShape,
 };
 use serde_json::Value;
 use sqlx::migrate::Migrator;
@@ -435,6 +435,34 @@ impl Store for PgStore {
         let more = sessions.len() > page.limit;
         sessions.truncate(page.limit);
         Ok(SessionPage { sessions, more })
+    }
+
+    async fn session_origins(
+        &self,
+        tenant: &str,
+        kind: Option<SessionKind>,
+    ) -> Result<Vec<SessionOrigin>, StoreError> {
+        self.ready().await?;
+        let rows = sqlx::query(
+            "select deployment, environment, max(updated_at) as last_used from sessions \
+             where tenant = $1 and ($2::text is null or kind = $2) \
+             group by deployment, environment \
+             order by last_used desc, deployment collate \"C\", environment collate \"C\"",
+        )
+        .bind(tenant)
+        .bind(kind.map(SessionKind::as_str))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(SessionOrigin {
+                    deployment: row.try_get("deployment").map_err(db)?,
+                    environment: row.try_get("environment").map_err(db)?,
+                    last_used: row.try_get("last_used").map_err(db)?,
+                })
+            })
+            .collect()
     }
 
     async fn delete_session(&self, id: &str) -> Result<bool, StoreError> {

@@ -2,7 +2,8 @@ use dive_core::run::Identity;
 use dive_core::store::{
     lost_too_often, Answer, AnswerOutcome, CancelOutcome, Entry, EntryBody, FenceError, Lease,
     NewEntry, NewSession, Page, Question, RunEnded, RunStarted, RunStatus, SealedToken,
-    SessionFilter, SessionKind, Span, StartError, StartRun, Store, LEASE_EXPIRES_AFTER, MAX_LOST,
+    SessionFilter, SessionKind, SessionOrigin, Span, StartError, StartRun, Store,
+    LEASE_EXPIRES_AFTER, MAX_LOST,
 };
 use dive_llm::types::ChatMessage;
 use dive_store::Clock;
@@ -180,6 +181,88 @@ pub async fn sessions_are_created_listed_filtered_paged_and_deleted(h: &Handles)
     assert!(store.delete_session(&first.id).await.unwrap(), "{name}");
     assert!(!store.delete_session(&first.id).await.unwrap(), "{name}");
     assert!(store.get_session(&first.id).await.unwrap().is_none());
+}
+
+fn from(tenant: &str, deployment: &str, environment: &str) -> Identity {
+    Identity {
+        user: "ada".into(),
+        tenant: tenant.into(),
+        deployment: deployment.into(),
+        environment: environment.into(),
+    }
+}
+
+fn origin(deployment: &str, environment: &str, last_used: i64) -> SessionOrigin {
+    SessionOrigin {
+        deployment: deployment.into(),
+        environment: environment.into(),
+        last_used,
+    }
+}
+
+pub async fn a_tenant_s_session_origins_are_distinct_and_newest_first(h: &Handles) {
+    let name = h.name;
+    let store = h.one.as_ref();
+    assert!(store
+        .session_origins("acme", None)
+        .await
+        .unwrap()
+        .is_empty());
+    let mut made = Vec::new();
+    for (title, identity, plan) in [
+        ("old api", from("acme", "api", "production"), false),
+        ("desk", from("acme", "desktop", "local"), false),
+        ("other tenant", from("globex", "worker", "staging"), false),
+        ("staging plan", from("acme", "api", "staging"), true),
+        ("new api", from("acme", "api", "production"), false),
+    ] {
+        h.time.advance(10);
+        let new = if plan {
+            NewSession::plan(title, "digest", &identity)
+        } else {
+            NewSession::chat(title, "chat", &identity)
+        };
+        made.push(store.create_session(new).await.unwrap().updated_at);
+    }
+
+    assert_eq!(
+        store.session_origins("acme", None).await.unwrap(),
+        [
+            origin("api", "production", made[4]),
+            origin("api", "staging", made[3]),
+            origin("desktop", "local", made[1]),
+        ],
+        "{name}"
+    );
+    assert_eq!(
+        store
+            .session_origins("acme", Some(SessionKind::Chat))
+            .await
+            .unwrap(),
+        [
+            origin("api", "production", made[4]),
+            origin("desktop", "local", made[1]),
+        ],
+        "{name}"
+    );
+    assert_eq!(
+        h.two
+            .session_origins("acme", Some(SessionKind::Plan))
+            .await
+            .unwrap(),
+        [origin("api", "staging", made[3])],
+        "{name}"
+    );
+    assert_eq!(
+        store.session_origins("globex", None).await.unwrap(),
+        [origin("worker", "staging", made[2])],
+        "{name}"
+    );
+    assert!(store
+        .session_origins("initech", None)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 pub async fn two_concurrent_starts_on_one_session_get_one_lease_and_one_busy(h: &Handles) {

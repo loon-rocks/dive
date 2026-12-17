@@ -705,6 +705,54 @@ pub struct SessionPage {
     pub more: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionOrigin {
+    pub deployment: String,
+    pub environment: String,
+    pub last_used: i64,
+}
+
+impl SessionOrigin {
+    pub fn sorted(mut origins: Vec<SessionOrigin>) -> Vec<SessionOrigin> {
+        origins.sort_by(|a, b| {
+            b.last_used
+                .cmp(&a.last_used)
+                .then_with(|| a.deployment.cmp(&b.deployment))
+                .then_with(|| a.environment.cmp(&b.environment))
+        });
+        origins
+    }
+
+    pub fn of<'a>(
+        sessions: impl IntoIterator<Item = &'a SessionMeta>,
+        tenant: &str,
+        kind: Option<SessionKind>,
+    ) -> Vec<SessionOrigin> {
+        let mut latest: std::collections::HashMap<(&str, &str), i64> =
+            std::collections::HashMap::new();
+        for meta in sessions {
+            if meta.tenant != tenant || kind.is_some_and(|kind| kind != meta.kind) {
+                continue;
+            }
+            let at = latest
+                .entry((meta.deployment.as_str(), meta.environment.as_str()))
+                .or_insert(meta.updated_at);
+            *at = (*at).max(meta.updated_at);
+        }
+        Self::sorted(
+            latest
+                .into_iter()
+                .map(|((deployment, environment), last_used)| SessionOrigin {
+                    deployment: deployment.to_string(),
+                    environment: environment.to_string(),
+                    last_used,
+                })
+                .collect(),
+        )
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
     #[error("session is busy: run {active_run} is in progress")]
@@ -934,6 +982,11 @@ pub trait Store: Send + Sync {
         filter: &SessionFilter,
         page: Page,
     ) -> Result<SessionPage, StoreError>;
+    async fn session_origins(
+        &self,
+        tenant: &str,
+        kind: Option<SessionKind>,
+    ) -> Result<Vec<SessionOrigin>, StoreError>;
     async fn delete_session(&self, id: &str) -> Result<bool, StoreError>;
     async fn set_active_agent(&self, lease: &Lease, agent: &str) -> Result<(), FenceError>;
     async fn set_attachments(&self, id: &str, attachments: &[Attachment])

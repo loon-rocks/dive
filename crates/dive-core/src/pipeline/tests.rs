@@ -546,6 +546,13 @@ impl crate::store::Store for ShapeOnlyStore {
     ) -> Result<crate::store::SessionPage, crate::store::StoreError> {
         unimplemented!()
     }
+    async fn session_origins(
+        &self,
+        _: &str,
+        _: Option<crate::store::SessionKind>,
+    ) -> Result<Vec<crate::store::SessionOrigin>, crate::store::StoreError> {
+        unimplemented!()
+    }
     async fn delete_session(&self, _: &str) -> Result<bool, crate::store::StoreError> {
         unimplemented!()
     }

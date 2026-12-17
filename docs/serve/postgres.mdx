@@ -68,3 +68,4 @@ grant select on _sqlx_migrations to dive_app;
 - **Leases use the database's clock.** A run's lease expires 30 seconds after its last renewal by Postgres's `now()`, so replicas with drifting clocks agree on which runs have stopped.
 - **Reaping.** Each replica looks for expired leases when it starts and every 10 seconds. Two replicas never end the same run: each takes the expired sessions the other hasn't locked.
 - **Tenants.** Runs stay scoped to the token's tenant on every replica, as they are with the file store.
+- **Where sessions came from.** An app that shows a tenant's sessions, such as the desktop app over a shared database, asks the store for the deployment and environment pairs that tenant's sessions were started from, most recently used first. Postgres answers in one query over the `sessions` table's tenant index rather than by listing the sessions.
