@@ -34,7 +34,7 @@ impl Modify for RunToken {
 #[openapi(
     info(
         title = "Dive",
-        description = "Start plan runs, watch their entries and cancel them over HTTP.",
+        description = "Start plan runs, watch their entries and cancel them over HTTP, and chat with agents through OpenAI-compatible endpoints.",
         license(name = "MIT")
     ),
     paths(
@@ -45,6 +45,9 @@ impl Modify for RunToken {
         super::stream::entries,
         super::runs::cancel,
         super::runs::answer,
+        super::chat::models,
+        super::chat::create_conversation,
+        super::chat::respond,
         super::catalog::list,
         super::catalog::show,
         super::catalog::versions,
@@ -63,6 +66,12 @@ impl Modify for RunToken {
         ErrorBody,
         ErrorDetail,
         super::stream::EntryDoc,
+        super::chat::ModelBody,
+        super::chat::ModelList,
+        super::chat::ConversationRequest,
+        super::chat::ConversationBody,
+        super::chat::ResponseRequest,
+        super::chat::ResponseBody,
         super::catalog::DefinitionBody,
         super::catalog::CatalogList,
         super::catalog::VersionList,
@@ -75,6 +84,7 @@ impl Modify for RunToken {
     tags(
         (name = "plans", description = "The plans this deployment serves"),
         (name = "runs", description = "Start, read, watch and cancel plan runs"),
+        (name = "chat", description = "Chat with the deployment's agents through OpenAI's models, conversations and responses endpoints"),
         (name = "catalog", description = "The token's tenant's own plans, agents and tools"),
     )
 )]
@@ -129,9 +139,21 @@ pub fn with_plans(mut doc: Value, plans: &[dive_runtime::ops::run::PlanInfo]) ->
     doc
 }
 
+pub fn with_agents(mut doc: Value, agents: &[dive_runtime::ops::chat::AgentInfo]) -> Value {
+    if agents.is_empty() {
+        return doc;
+    }
+    let names: Vec<&str> = agents.iter().map(|agent| agent.name.as_str()).collect();
+    if let Some(model) = doc.pointer_mut("/components/schemas/ResponseRequest/properties/model") {
+        model["enum"] = json!(names);
+    }
+    doc
+}
+
 pub async fn deployment(State(state): State<Arc<AppState>>) -> Json<Value> {
     let plans = dive_runtime::ops::run::plans(&state.runtime);
-    Json(with_plans(generic(), &plans))
+    let agents = dive_runtime::ops::chat::agents(&state.runtime);
+    Json(with_agents(with_plans(generic(), &plans), &agents))
 }
 
 pub async fn page() -> Html<&'static str> {
@@ -206,5 +228,19 @@ mod tests {
             "issue"
         );
         assert!(doc["paths"]["/v1/plans/{plan}/runs"].is_object());
+    }
+
+    #[test]
+    fn the_deployment_document_lists_its_agents_as_the_responses_model() {
+        let agents = vec![dive_runtime::ops::chat::AgentInfo {
+            name: "support".into(),
+            description: "Answers customers".into(),
+            catalog_version: None,
+        }];
+        let doc = with_agents(generic(), &agents);
+        assert_eq!(
+            doc["components"]["schemas"]["ResponseRequest"]["properties"]["model"]["enum"],
+            json!(["support"])
+        );
     }
 }

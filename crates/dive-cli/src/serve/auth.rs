@@ -146,6 +146,8 @@ pub struct Claims {
     #[serde(default)]
     pub plan: Option<String>,
     #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
     pub jti: Option<String>,
 }
 

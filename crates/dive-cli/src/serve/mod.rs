@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod catalog;
+pub mod chat;
 pub mod dev_key;
 pub mod error;
 pub mod limits;
@@ -61,6 +62,7 @@ pub struct AppState {
 struct Live {
     control: RunControl,
     deltas: broadcast::Sender<Delta>,
+    finishes: bool,
 }
 
 impl AppState {
@@ -116,7 +118,25 @@ impl AppState {
         if self.draining() {
             control.interrupt();
         }
-        live.insert(run.to_string(), Live { control, deltas });
+        live.insert(
+            run.to_string(),
+            Live {
+                control,
+                deltas,
+                finishes: false,
+            },
+        );
+    }
+
+    pub fn track_turn(&self, run: &str, control: RunControl, deltas: broadcast::Sender<Delta>) {
+        self.live().insert(
+            run.to_string(),
+            Live {
+                control,
+                deltas,
+                finishes: true,
+            },
+        );
     }
 
     pub fn forget(&self, run: &str) {
@@ -144,7 +164,7 @@ impl AppState {
         if self.draining.swap(true, Ordering::SeqCst) {
             return;
         }
-        for run in live.values() {
+        for run in live.values().filter(|run| !run.finishes) {
             run.control.interrupt();
         }
     }
@@ -260,6 +280,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/runs/{run}/entries", get(stream::entries))
         .route("/v1/runs/{run}/cancel", post(runs::cancel))
         .route("/v1/runs/{run}/answers", post(runs::answer))
+        .route("/v1/models", get(chat::models))
+        .route("/v1/conversations", post(chat::create_conversation))
+        .route("/v1/responses", post(chat::respond))
         .route("/v1/catalog", get(catalog::list))
         .route(
             "/v1/catalog/{kind}/{name}",

@@ -119,13 +119,14 @@ async fn dispatch(command: Command, verbose: u8) -> Result<()> {
             command:
                 Some(cli::ServeCommand::Token {
                     plan,
+                    session,
                     tenant,
                     sub,
                     scope,
                     dir,
                 }),
             ..
-        } => serve::dev_key::print_token(dir, plan, tenant, sub, scope),
+        } => serve::dev_key::print_token(dir, plan, session, tenant, sub, scope),
         Command::Serve {
             command: None,
             listen,

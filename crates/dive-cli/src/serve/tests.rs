@@ -1529,3 +1529,783 @@ async fn each_ask_inside_a_map_is_answered_once_and_replayed_by_its_path() {
         .collect();
     assert_eq!(kept, [true, false], "{body}");
 }
+
+#[derive(Clone)]
+enum Say {
+    Text(&'static str),
+    Call(&'static str, Value),
+    Fail,
+    Slow(u64, &'static str),
+}
+
+#[derive(Default)]
+struct Script {
+    says: std::sync::Mutex<std::collections::VecDeque<Say>>,
+    seen: std::sync::Mutex<Vec<dive_llm::types::ChatRequest>>,
+}
+
+impl Script {
+    fn said(&self) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| serde_json::to_string(&request.messages).unwrap())
+            .collect()
+    }
+}
+
+struct Scripted(Arc<Script>);
+
+fn reply(
+    content: Option<&str>,
+    calls: Vec<dive_llm::types::ToolCall>,
+) -> dive_llm::types::ChatResponse {
+    dive_llm::types::ChatResponse {
+        content: content.map(str::to_string),
+        stop_reason: if calls.is_empty() {
+            dive_llm::types::StopReason::EndTurn
+        } else {
+            dive_llm::types::StopReason::ToolUse
+        },
+        tool_calls: calls,
+        thinking: Vec::new(),
+        structured: None,
+        usage: dive_llm::types::Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            ..Default::default()
+        },
+    }
+}
+
+impl Scripted {
+    async fn next(
+        &self,
+        request: dive_llm::types::ChatRequest,
+    ) -> Result<(Option<&'static str>, dive_llm::types::ChatResponse), dive_llm::LlmError> {
+        self.0.seen.lock().unwrap().push(request);
+        let say = self.0.says.lock().unwrap().pop_front();
+        match say {
+            Some(Say::Text(text)) => Ok((Some(text), reply(Some(text), Vec::new()))),
+            Some(Say::Slow(ms, text)) => {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                Ok((Some(text), reply(Some(text), Vec::new())))
+            }
+            Some(Say::Call(name, arguments)) => Ok((
+                None,
+                reply(
+                    None,
+                    vec![dive_llm::types::ToolCall {
+                        id: format!("call_{name}"),
+                        name: name.to_string(),
+                        arguments,
+                    }],
+                ),
+            )),
+            Some(Say::Fail) | None => {
+                Err(dive_llm::LlmError::Unsupported("the model broke".into()))
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl dive_llm::ChatProvider for Scripted {
+    async fn chat(
+        &self,
+        request: dive_llm::types::ChatRequest,
+    ) -> Result<dive_llm::types::ChatResponse, dive_llm::LlmError> {
+        self.next(request).await.map(|(_, response)| response)
+    }
+
+    async fn chat_stream(
+        &self,
+        request: dive_llm::types::ChatRequest,
+    ) -> Result<dive_llm::types::EventStream, dive_llm::LlmError> {
+        use futures::StreamExt;
+        let (text, response) = self.next(request).await?;
+        let mut events = Vec::new();
+        if let Some(text) = text {
+            let half = text.len() / 2;
+            events.push(Ok(dive_llm::types::StreamEvent::TextDelta(
+                text[..half].to_string(),
+            )));
+            events.push(Ok(dive_llm::types::StreamEvent::TextDelta(
+                text[half..].to_string(),
+            )));
+        }
+        events.push(Ok(dive_llm::types::StreamEvent::Completed(response)));
+        Ok(futures::stream::iter(events).boxed())
+    }
+}
+
+const HELPER: &str = "name: helper\ndescription: Answers questions about orders.\nmodel: chat\ntools: [user__stamp]\nhandoffs: [expert]\nsystem_prompt: You help.\n";
+const EXPERT: &str = "name: expert\ndescription: Knows everything.\nmodel: chat\ntools: []\nsystem_prompt: You know.\n";
+
+fn chat_runtime(root: &Path, script: &Arc<Script>, store: Option<&str>) -> Arc<Runtime> {
+    let tools = root.join("tools");
+    let agents = root.join(".dive/agents");
+    std::fs::create_dir_all(&tools).unwrap();
+    std::fs::create_dir_all(&agents).unwrap();
+    tool(&tools, "stamp", "echo '{\\\"ok\\\": true}'");
+    std::fs::write(agents.join("helper.yaml"), HELPER).unwrap();
+    std::fs::write(agents.join("expert.yaml"), EXPERT).unwrap();
+    let mut config = dive_config::Config::default();
+    config.tools.paths = vec![tools];
+    config.plans.paths = Vec::new();
+    config.identity.deployment = Some("test".into());
+    config.identity.environment = Some("test".into());
+    let provider: Arc<dyn dive_llm::ChatProvider> = Arc::new(Scripted(script.clone()));
+    let router = dive_llm::ModelRouter::with_providers(
+        std::collections::HashMap::from([("scripted".to_string(), provider)]),
+        dive_config::ModelRoles::from([(
+            "default",
+            dive_config::ModelChoice {
+                kind: None,
+                provider: "scripted".to_string(),
+                model: "scripted".to_string(),
+                temperature: None,
+                description: None,
+                fallbacks: Vec::new(),
+                context_window: None,
+                images: None,
+            },
+        )]),
+    );
+    let options = RuntimeOptions {
+        storage_backend: Some(store.unwrap_or("memory").to_string()),
+        mode: Mode::Serve,
+        ..Default::default()
+    };
+    Arc::new(
+        Runtime::with_router(config, InstalledPacks::default(), options, router)
+            .unwrap()
+            .on_workspace(&Workspace::new(root)),
+    )
+}
+
+fn chat_harness_on(
+    max_runs: usize,
+    max_runs_per_tenant: usize,
+    says: Vec<Say>,
+    store: Option<Arc<dyn dive_core::Store>>,
+) -> (Harness, Arc<Script>) {
+    let root = tempfile::tempdir().unwrap();
+    let script = Arc::new(Script::default());
+    script.says.lock().unwrap().extend(says);
+    let runtime = chat_runtime(root.path(), &script, None);
+    let store = store.unwrap_or_else(|| runtime.store().unwrap());
+    let key = DevKey::generate().unwrap();
+    let verifier = super::auth::Verifier::new(DEV_ISSUER, DEV_AUDIENCE)
+        .trust_pem(key.public_pem().as_bytes(), "test")
+        .unwrap();
+    let serve = dive_config::ServeConfig {
+        max_runs,
+        max_runs_per_tenant,
+        ..Default::default()
+    };
+    let mut state = AppState::new(runtime, store, verifier, &serve, true);
+    Arc::get_mut(&mut state).unwrap().poll = Duration::from_millis(10);
+    let env_file = root.path().join("env.txt");
+    (
+        Harness {
+            _root: root,
+            state,
+            key,
+            env_file,
+        },
+        script,
+    )
+}
+
+fn chat_harness(says: Vec<Say>) -> (Harness, Arc<Script>) {
+    chat_harness_on(4, 4, says, None)
+}
+
+const CHATTER: &str = "models:read conversations:write runs:read runs:cancel";
+
+impl Harness {
+    async fn conversation(&self, tenant: &str) -> String {
+        let token = self.token_with(None, tenant, CHATTER, json!({}));
+        let (status, body) = self.post("/v1/conversations", &token, "{}").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["id"].as_str().unwrap().to_string()
+    }
+
+    fn turn_token(&self, tenant: &str, session: &str, jti: Option<&str>) -> String {
+        let mut extra = json!({ "session": session });
+        if let Some(jti) = jti {
+            extra["jti"] = json!(jti);
+        }
+        self.token_with(None, tenant, "", extra)
+    }
+
+    async fn turn(&self, token: &str, session: &str, input: &str) -> (StatusCode, Value) {
+        self.post(
+            "/v1/responses",
+            token,
+            &json!({"model": "helper", "conversation": session, "input": input}).to_string(),
+        )
+        .await
+    }
+
+    async fn turn_stream(
+        &self,
+        token: &str,
+        session: &str,
+        input: &str,
+    ) -> (StatusCode, Vec<(String, Value)>) {
+        let response = self
+            .app()
+            .oneshot(
+                Request::post("/v1/responses")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"model": "helper", "conversation": session, "input": [{"role": "user", "content": [{"type": "input_text", "text": input}]}], "stream": true})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = tokio::time::timeout(Duration::from_secs(20), response.into_body().collect())
+            .await
+            .unwrap()
+            .unwrap()
+            .to_bytes();
+        let events = parse_sse(&String::from_utf8_lossy(&bytes))
+            .into_iter()
+            .map(|(_, event, data)| (event, data))
+            .collect();
+        (status, events)
+    }
+}
+
+#[tokio::test]
+async fn models_lists_the_deployed_agents_for_a_token_with_models_read() {
+    let (h, _) = chat_harness(Vec::new());
+    let (status, body) = h
+        .get(
+            "/v1/models",
+            &h.token_with(None, "acme", "models:read", json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["object"], "list");
+    let ids: Vec<&str> = body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|model| model["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["expert", "helper"]);
+    assert_eq!(body["data"][1]["object"], "model");
+    assert_eq!(body["data"][1]["owned_by"], "test");
+    assert_eq!(
+        body["data"][1]["description"],
+        "Answers questions about orders."
+    );
+    let (status, body) = h.get("/v1/models", &h.reader("acme")).await;
+    assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "forbidden"));
+}
+
+#[tokio::test]
+async fn creating_a_conversation_makes_a_chat_session_for_the_tokens_tenant_and_user() {
+    let (h, _) = chat_harness(Vec::new());
+    let token = h.token_with(None, "acme", CHATTER, json!({}));
+    let (status, body) = h
+        .post(
+            "/v1/conversations",
+            &token,
+            r#"{"metadata": {"topic": "orders"}}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["object"], "conversation");
+    assert_eq!(body["metadata"], json!({"topic": "orders"}));
+    let id = body["id"].as_str().unwrap();
+    let session = h.state.store.get_session(id).await.unwrap().unwrap();
+    assert_eq!(session.kind, dive_core::store::SessionKind::Chat);
+    assert_eq!(
+        (session.tenant.as_str(), session.owner.as_str()),
+        ("acme", "ada@example.com")
+    );
+    let (status, body) = h.post("/v1/conversations", &h.reader("acme"), "").await;
+    assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "forbidden"));
+    let (status, body) = h
+        .post(
+            "/v1/conversations",
+            &token,
+            r#"{"items": [{"role": "user", "content": "hi"}]}"#,
+        )
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::BAD_REQUEST, "bad_request")
+    );
+}
+
+#[tokio::test]
+async fn a_turn_returns_a_response_whose_id_is_the_run_and_whose_output_is_the_reply() {
+    let (h, _) = chat_harness(vec![Say::Text("Your order shipped.")]);
+    let session = h.conversation("acme").await;
+    let token = h.turn_token("acme", &session, Some("turn-1"));
+    let (status, body) = h.turn(&token, &session, "Where is my order?").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], "turn-1");
+    assert_eq!(body["object"], "response");
+    assert_eq!(body["status"], "completed");
+    assert_eq!(body["model"], "helper");
+    assert_eq!(body["conversation"]["id"], session.as_str());
+    assert_eq!(body["output"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["output"][0]["type"], "message");
+    assert_eq!(
+        body["output"][0]["content"][0]["text"],
+        "Your order shipped."
+    );
+    assert_eq!(body["usage"]["output_tokens"], 5);
+    let run = h.finished("turn-1", "acme").await;
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["session_id"], session.as_str());
+    let meta = h.state.store.get_run("turn-1").await.unwrap().unwrap();
+    assert_eq!(meta.owner, "ada@example.com");
+    assert!(h.state.limits.running() == 0);
+}
+
+#[tokio::test]
+async fn a_streamed_turn_sends_responses_events_in_order_with_tool_calls_and_handoffs() {
+    let (h, _) = chat_harness(vec![
+        Say::Call("user__stamp", json!({})),
+        Say::Call("transfer_to_expert", json!({})),
+        Say::Text("All stamped."),
+    ]);
+    let session = h.conversation("acme").await;
+    let token = h.turn_token("acme", &session, Some("turn-s"));
+    let (status, events) = h.turn_stream(&token, &session, "Stamp it").await;
+    assert_eq!(status, StatusCode::OK);
+    let kinds: Vec<&str> = events.iter().map(|(kind, _)| kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "response.created",
+            "response.in_progress",
+            "response.output_item.added",
+            "response.function_call_arguments.done",
+            "response.output_item.done",
+            "response.output_item.added",
+            "response.output_item.done",
+            "response.output_item.added",
+            "response.function_call_arguments.done",
+            "response.output_item.done",
+            "response.output_item.added",
+            "response.output_item.done",
+            "dive.handoff",
+            "response.output_item.added",
+            "response.content_part.added",
+            "response.output_text.delta",
+            "response.output_text.delta",
+            "response.output_text.done",
+            "response.content_part.done",
+            "response.output_item.done",
+            "response.completed",
+        ],
+        "{events:?}"
+    );
+    let numbers: Vec<u64> = events
+        .iter()
+        .map(|(_, data)| data["sequence_number"].as_u64().unwrap())
+        .collect();
+    assert_eq!(numbers, (0..events.len() as u64).collect::<Vec<u64>>());
+    assert_eq!(events[0].1["response"]["id"], "turn-s");
+    assert_eq!(events[0].1["response"]["status"], "in_progress");
+    assert_eq!(events[2].1["item"]["name"], "user__stamp");
+    assert_eq!(events[12].1["to"], "expert");
+    let done = &events.last().unwrap().1["response"];
+    assert_eq!(done["status"], "completed");
+    let output = done["output"].as_array().unwrap();
+    assert_eq!(output.len(), 5, "{done}");
+    assert_eq!(output[4]["content"][0]["text"], "All stamped.");
+    let streamed: Vec<&Value> = events
+        .iter()
+        .filter(|(kind, _)| kind == "response.output_item.done")
+        .map(|(_, data)| &data["item"]["id"])
+        .collect();
+    let returned: Vec<&Value> = output.iter().map(|item| &item["id"]).collect();
+    assert_eq!(streamed, returned);
+}
+
+#[tokio::test]
+async fn a_second_turn_while_one_runs_gets_turn_in_progress() {
+    let (h, _) = chat_harness(vec![Say::Slow(600, "slow answer")]);
+    let session = h.conversation("acme").await;
+    let first = h.turn_token("acme", &session, Some("turn-a"));
+    let running = {
+        let app = h.app();
+        let session = session.clone();
+        tokio::spawn(async move {
+            app.oneshot(
+                Request::post("/v1/responses")
+                    .header("authorization", format!("Bearer {first}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"model": "helper", "conversation": session, "input": "first"})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        })
+    };
+    for _ in 0..100 {
+        let meta = h.state.store.get_session(&session).await.unwrap().unwrap();
+        if meta.active_run.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let second = h.turn_token("acme", &session, Some("turn-b"));
+    let (status, body) = h.turn(&second, &session, "second").await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "turn_in_progress"),
+        "{body}"
+    );
+    assert_eq!(body["error"]["run_id"], "turn-a");
+    assert_eq!(body["error"]["session_id"], session.as_str());
+    assert_eq!(running.await.unwrap(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_turn_token_must_name_the_conversation_in_its_session_claim() {
+    let (h, _) = chat_harness(vec![Say::Text("hi")]);
+    let session = h.conversation("acme").await;
+    let other = h.conversation("acme").await;
+    let (status, body) = h
+        .turn(&h.turn_token("acme", &other, None), &session, "hi")
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "forbidden"),
+        "{body}"
+    );
+    let (status, body) = h
+        .turn(&h.start_token("stamp", "acme"), &session, "hi")
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "forbidden"),
+        "{body}"
+    );
+    let (status, body) = h
+        .post(
+            "/v1/responses",
+            &h.turn_token("acme", &session, None),
+            &json!({"model": "nobody", "conversation": session, "input": "hi"}).to_string(),
+        )
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::NOT_FOUND, "not_found"),
+        "{body}"
+    );
+    assert!(h
+        .state
+        .store
+        .get_session(&session)
+        .await
+        .unwrap()
+        .unwrap()
+        .active_run
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_reused_turn_jti_is_an_idempotency_violation_naming_the_run_and_session() {
+    let (h, _) = chat_harness(vec![Say::Text("one"), Say::Text("two")]);
+    let session = h.conversation("acme").await;
+    let token = h.turn_token("acme", &session, Some("turn-once"));
+    let (status, _) = h.turn(&token, &session, "hi").await;
+    assert_eq!(status, StatusCode::OK);
+    let again = h.turn_token("acme", &session, Some("turn-once"));
+    let (status, body) = h.turn(&again, &session, "hi again").await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "idempotency_violation"),
+        "{body}"
+    );
+    assert_eq!(body["error"]["run_id"], "turn-once");
+    assert_eq!(body["error"]["session_id"], session.as_str());
+}
+
+#[tokio::test]
+async fn another_tenants_conversation_is_forbidden() {
+    let (h, _) = chat_harness(vec![Say::Text("hi")]);
+    let session = h.conversation("acme").await;
+    let token = h.turn_token("globex", &session, None);
+    let (status, body) = h.turn(&token, &session, "hi").await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "forbidden"),
+        "{body}"
+    );
+    let (status, body) = h.get("/v1/runs/whatever", &h.reader("globex")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn a_failed_turns_messages_never_reach_the_next_turns_model() {
+    let (h, script) = chat_harness(vec![Say::Fail, Say::Text("fine now")]);
+    let session = h.conversation("acme").await;
+    let (status, body) = h
+        .turn(
+            &h.turn_token("acme", &session, Some("turn-bad")),
+            &session,
+            "SECRET-FIRST",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "failed", "{body}");
+    assert_eq!(body["error"]["code"], "server_error");
+    let (status, body) = h
+        .turn(
+            &h.turn_token("acme", &session, Some("turn-good")),
+            &session,
+            "second try",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "completed", "{body}");
+    let said = script.said();
+    let last = said.last().unwrap();
+    assert!(last.contains("second try"), "{last}");
+    assert!(!last.contains("SECRET-FIRST"), "{last}");
+}
+
+#[tokio::test]
+async fn a_conversation_continues_on_another_replica_sharing_the_store() {
+    let (h, script) = chat_harness(vec![Say::Text("Noted: blue."), Say::Text("It was blue.")]);
+    let session = h.conversation("acme").await;
+    let (status, _) = h
+        .turn(
+            &h.turn_token("acme", &session, None),
+            &session,
+            "My favourite colour is blue",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let replica = Harness {
+        _root: tempfile::tempdir().unwrap(),
+        state: peer(&h),
+        key: DevKey::generate().unwrap(),
+        env_file: h.env_file.clone(),
+    };
+    let token = h.turn_token("acme", &session, None);
+    let response = router(replica.state.clone())
+        .oneshot(
+            Request::post("/v1/responses")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"model": "helper", "conversation": session, "input": "What was it?"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let said = script.said();
+    assert!(said.last().unwrap().contains("Noted: blue."), "{said:?}");
+}
+
+#[tokio::test]
+async fn chat_turns_count_against_the_tenants_run_limit() {
+    let (h, _) = chat_harness_on(4, 1, vec![Say::Slow(500, "slow"), Say::Text("quick")], None);
+    let busy = h.conversation("acme").await;
+    let other = h.conversation("acme").await;
+    let token = h.turn_token("acme", &busy, None);
+    let app = h.app();
+    let body = json!({"model": "helper", "conversation": busy, "input": "first"}).to_string();
+    let running = tokio::spawn(async move {
+        app.oneshot(
+            Request::post("/v1/responses")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+    });
+    for _ in 0..100 {
+        if h.state.limits.running() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (status, body) = h
+        .turn(&h.turn_token("acme", &other, None), &other, "hi")
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::TOO_MANY_REQUESTS, "at_capacity"),
+        "{body}"
+    );
+    assert_eq!(running.await.unwrap(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn draining_lets_a_chat_turn_finish_and_forcing_fails_it() {
+    let (h, _) = chat_harness(vec![
+        Say::Slow(400, "made it"),
+        Say::Slow(5_000, "too late"),
+    ]);
+    let session = h.conversation("acme").await;
+    let token = h.turn_token("acme", &session, Some("turn-drain"));
+    let app = h.app();
+    let body = json!({"model": "helper", "conversation": session, "input": "first"}).to_string();
+    let running = tokio::spawn(async move {
+        app.oneshot(
+            Request::post("/v1/responses")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.state.drain();
+    tokio::time::timeout(Duration::from_secs(5), h.state.wait_for_runs())
+        .await
+        .unwrap();
+    assert_eq!(running.await.unwrap(), StatusCode::OK);
+    let meta = h.state.store.get_run("turn-drain").await.unwrap().unwrap();
+    assert_eq!(meta.status, RunStatus::Completed);
+    let (status, body) = h
+        .turn(&h.turn_token("acme", &session, None), &session, "more")
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::SERVICE_UNAVAILABLE, "shutting_down"),
+        "{body}"
+    );
+
+    let (h, _) = chat_harness(vec![Say::Slow(5_000, "too late")]);
+    let session = h.conversation("acme").await;
+    let token = h.turn_token("acme", &session, Some("turn-forced"));
+    let app = h.app();
+    let body = json!({"model": "helper", "conversation": session, "input": "first"}).to_string();
+    tokio::spawn(async move {
+        let _ = app
+            .oneshot(
+                Request::post("/v1/responses")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await;
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.state.drain();
+    h.state.force();
+    tokio::time::timeout(Duration::from_secs(2), h.state.wait_for_runs())
+        .await
+        .unwrap();
+    let meta = h.state.store.get_run("turn-forced").await.unwrap().unwrap();
+    assert_eq!(meta.status, RunStatus::Failed);
+}
+
+#[tokio::test]
+async fn a_conversation_continues_across_two_replicas_on_postgres() {
+    let Ok(url) = std::env::var("DIVE_TEST_POSTGRES_URL") else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "DIVE_TEST_POSTGRES_URL must be set in CI"
+        );
+        return;
+    };
+    let schema = format!("t_{}", uuid::Uuid::new_v4().simple());
+    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::query(&format!("create schema {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+    let settings = dive_store::PgSettings {
+        schema: Some(schema),
+        ..dive_store::PgSettings::new(&url)
+    };
+    let first: Arc<dive_store::PgStore> = Arc::new(dive_store::PgStore::open(&settings).unwrap());
+    first.migrate().await.unwrap();
+    let second: Arc<dyn dive_core::Store> = Arc::new(dive_store::PgStore::open(&settings).unwrap());
+    let (a, script) = chat_harness_on(
+        4,
+        4,
+        vec![
+            Say::Text("Noted: blue."),
+            Say::Slow(500, "It was blue."),
+            Say::Text("late"),
+        ],
+        Some(first as Arc<dyn dive_core::Store>),
+    );
+    let b_state = AppState::new(
+        a.state.runtime.clone(),
+        second,
+        a.state.verifier.clone(),
+        &dive_config::ServeConfig::default(),
+        false,
+    );
+    let session = a.conversation("acme").await;
+    let (status, body) = a
+        .turn(
+            &a.turn_token("acme", &session, None),
+            &session,
+            "My favourite colour is blue",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let token = a.turn_token("acme", &session, None);
+    let body =
+        json!({"model": "helper", "conversation": session, "input": "What was it?"}).to_string();
+    let on_b = router(b_state.clone());
+    let running = tokio::spawn(async move {
+        on_b.oneshot(
+            Request::post("/v1/responses")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+    });
+    for _ in 0..200 {
+        let meta = a.state.store.get_session(&session).await.unwrap().unwrap();
+        if meta.active_run.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (status, body) = a
+        .turn(&a.turn_token("acme", &session, None), &session, "and now?")
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "turn_in_progress"),
+        "{body}"
+    );
+    assert_eq!(running.await.unwrap(), StatusCode::OK);
+    let said = script.said();
+    assert!(said.last().unwrap().contains("Noted: blue."), "{said:?}");
+}

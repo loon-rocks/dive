@@ -10,7 +10,7 @@ use crate::writer::{LeaseTiming, RunWriter};
 use anyhow::{Context, Result};
 use dive_core::agent::conversation::{Conversation, ConversationTurn};
 use dive_core::pipeline::doc::PlanDoc;
-use dive_core::run::Identity;
+use dive_core::run::{Identity, RunToken};
 use dive_core::store::{
     Entry, NewSession, RunEnded, RunStarted, RunStatus, SessionKind, SessionMeta, StartError,
     StartRun,
@@ -190,6 +190,11 @@ impl ChatStart {
 
     pub fn with_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.root = Some(root.into());
+        self
+    }
+
+    pub fn with_origin(mut self, origin: crate::identity::RunOrigin) -> Self {
+        self.origin = origin;
         self
     }
 
@@ -452,6 +457,44 @@ pub struct SessionBusy {
     pub run: String,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("run {run} already exists in session {session}")]
+pub struct RunTaken {
+    pub run: String,
+    pub session: String,
+}
+
+pub type EntryTap = Arc<dyn Fn(&NewEntry, Option<u64>) + Send + Sync>;
+
+#[derive(Default)]
+pub struct TurnAs {
+    pub run_id: String,
+    pub token: Option<RunToken>,
+    pub tap: Option<EntryTap>,
+    pub started: Option<tokio::sync::oneshot::Sender<()>>,
+    pub control: Option<crate::ops::run::RunControl>,
+}
+
+impl TurnAs {
+    fn interrupted(&self) -> bool {
+        self.control
+            .as_ref()
+            .is_some_and(crate::ops::run::RunControl::interrupted)
+    }
+}
+
+fn tapped(hook: dive_core::store::EntryHook, tap: Option<EntryTap>) -> dive_core::store::EntryHook {
+    match tap {
+        None => hook,
+        Some(tap) => Arc::new(move |entry: NewEntry| {
+            let observed = entry.clone();
+            let seq = hook(entry);
+            tap(&observed, seq);
+            seq
+        }),
+    }
+}
+
 impl ChatSession {
     pub fn session(&self) -> Option<&SessionMeta> {
         self.session.as_ref()
@@ -641,18 +684,39 @@ impl ChatSession {
     }
 
     pub async fn send_with(&mut self, message: &str, images: Vec<String>) -> Result<TurnReport> {
-        self.turn(Some(dive_llm::types::ChatMessage::User {
-            content: message.to_string(),
-            images,
-        }))
+        self.turn(
+            Some(dive_llm::types::ChatMessage::User {
+                content: message.to_string(),
+                images,
+            }),
+            None,
+        )
+        .await
+    }
+
+    pub async fn send_as(&mut self, message: &str, turn: TurnAs) -> Result<TurnReport> {
+        if self.session.is_none() {
+            anyhow::bail!("a turn with its own run id needs an existing session");
+        }
+        self.turn(
+            Some(dive_llm::types::ChatMessage::User {
+                content: message.to_string(),
+                images: Vec::new(),
+            }),
+            Some(turn),
+        )
         .await
     }
 
     pub async fn begin(&mut self) -> Result<TurnReport> {
-        self.turn(None).await
+        self.turn(None, None).await
     }
 
-    async fn turn(&mut self, user: Option<dive_llm::types::ChatMessage>) -> Result<TurnReport> {
+    async fn turn(
+        &mut self,
+        user: Option<dive_llm::types::ChatMessage>,
+        mut turn_as: Option<TurnAs>,
+    ) -> Result<TurnReport> {
         let message = match &user {
             Some(dive_llm::types::ChatMessage::User { content, .. }) => Some(content.as_str()),
             _ => None,
@@ -687,7 +751,18 @@ impl ChatSession {
         if let Some(cancel) = &self.cancel {
             cancel.rearm();
         }
-        let run = Arc::new(self.origin.open(self.events.clone(), None));
+        let run = Arc::new(match &turn_as {
+            Some(turn_as) => {
+                let run =
+                    dive_core::run::Run::new(self.origin.identity().clone(), self.events.clone())
+                        .with_id(dive_core::run::RunId::from(turn_as.run_id.as_str()));
+                match &turn_as.token {
+                    Some(token) => run.with_token(token.clone()),
+                    None => run,
+                }
+            }
+            None => self.origin.open(self.events.clone(), None),
+        });
         let mut persist_error = None;
         let writer = match &self.session {
             Some(meta) => {
@@ -706,6 +781,10 @@ impl ChatSession {
                         }
                         .into());
                     }
+                    Err(StartError::Duplicate { run, session }) if turn_as.is_some() => {
+                        return Err(RunTaken { run, session }.into());
+                    }
+                    Err(error) if turn_as.is_some() => return Err(error.into()),
                     Err(error) => {
                         persist_error = Some(anyhow::Error::new(error));
                         None
@@ -714,6 +793,9 @@ impl ChatSession {
             }
             None => None,
         };
+        if let Some(started) = turn_as.as_mut().and_then(|turn_as| turn_as.started.take()) {
+            let _ = started.send(());
+        }
         if let Some(writer) = &writer {
             if self.recorded_agent.as_deref() != Some(self.active.as_str()) {
                 writer.set_agent(&self.active);
@@ -728,7 +810,8 @@ impl ChatSession {
             });
         }
         let mut conversation = self.conversation.clone();
-        conversation.entries = writer.as_ref().map(RunWriter::hook);
+        let tap = turn_as.as_ref().and_then(|turn_as| turn_as.tap.clone());
+        conversation.entries = writer.as_ref().map(|writer| tapped(writer.hook(), tap));
         let history = self.history.clone();
         let active = self.active.clone();
         let cancel = self.cancel.clone();
@@ -822,7 +905,11 @@ impl ChatSession {
                             tracing::warn!(error = %problem, "the failed turn's trace couldn't be saved");
                         }
                     }
-                    let ended = if cancelled {
+                    let shut_down = turn_as.as_ref().is_some_and(TurnAs::interrupted)
+                        && !writer.cancel_requested();
+                    let ended = if shut_down {
+                        RunEnded::failed(crate::ops::run::SHUTDOWN_REASON)
+                    } else if cancelled {
                         RunEnded::new(RunStatus::Cancelled)
                     } else {
                         RunEnded::failed(&error.to_string())

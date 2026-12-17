@@ -35,6 +35,7 @@ pub fn claims(request: &TokenRequest) -> serde_json::Value {
 pub fn print_token(
     dir: Option<PathBuf>,
     plan: Option<String>,
+    session: Option<String>,
     tenant: String,
     sub: String,
     scope: String,
@@ -46,7 +47,7 @@ pub fn print_token(
     let data_dir = dive_config::expand_tilde(&loaded.config.settings.data_dir);
     let key = DevKey::load(&data_dir)?;
     let serve = loaded.config.serve.unwrap_or_default();
-    let token = key.sign(&claims(&TokenRequest {
+    let mut claims = claims(&TokenRequest {
         issuer: serve.issuer.as_deref().unwrap_or(DEV_ISSUER),
         audience: serve.audience.as_deref().unwrap_or(DEV_AUDIENCE),
         plan: plan.as_deref(),
@@ -54,7 +55,11 @@ pub fn print_token(
         sub: &sub,
         scope: &scope,
         now: chrono::Utc::now().timestamp(),
-    }))?;
+    });
+    if let Some(session) = session {
+        claims["session"] = json!(session);
+    }
+    let token = key.sign(&claims)?;
     crate::commands::outcome::report(
         crate::commands::outcome::Outcome::raw(format!("{token}\n"), json!({ "token": token })),
         false,

@@ -36,6 +36,8 @@ pub enum ServeError {
     KindNotAllowed(String),
     #[error("{0}")]
     NotAsking(String),
+    #[error("conversation {session} is busy: run {run} is still in progress")]
+    TurnInProgress { run: String, session: String },
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -67,7 +69,9 @@ impl ServeError {
             Self::InvalidToken(_) => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) | Self::KindNotAllowed(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::NameTaken(_) | Self::NotAsking(_) => StatusCode::CONFLICT,
+            Self::NameTaken(_) | Self::NotAsking(_) | Self::TurnInProgress { .. } => {
+                StatusCode::CONFLICT
+            }
             Self::Duplicate { .. } | Self::JtiTaken => StatusCode::CONFLICT,
             Self::InvalidInput { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Self::PlanUnavailable(_) | Self::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
@@ -90,6 +94,7 @@ impl ServeError {
             Self::NameTaken(_) => dive_core::catalog::NAME_TAKEN,
             Self::KindNotAllowed(_) => dive_core::catalog::KIND_NOT_ALLOWED,
             Self::NotAsking(_) => "not_asking",
+            Self::TurnInProgress { .. } => "turn_in_progress",
             Self::Internal(_) => "internal",
         }
     }
@@ -103,7 +108,7 @@ impl ServeError {
         };
         error.insert("message".into(), json!(message));
         match self {
-            Self::Duplicate { run, session } => {
+            Self::Duplicate { run, session } | Self::TurnInProgress { run, session } => {
                 error.insert("run_id".into(), json!(run));
                 error.insert("session_id".into(), json!(session));
             }
