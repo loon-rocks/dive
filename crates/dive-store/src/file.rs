@@ -26,8 +26,9 @@ use crate::session::Clock;
 use dive_core::run::Identity;
 use dive_core::store::{
     Answer, AnswerOutcome, Attachment, CancelOutcome, Claimed, Entry, FenceError, Lease,
-    NewSession, Page, Question, Reaped, Renewal, RunEnded, RunMeta, SessionFilter, SessionMeta,
-    SessionPage, Span, StartError, StartRun, Store, StoreError, ToolShape,
+    NewSession, Page, Question, Reaped, Renewal, RunEnded, RunMeta, SessionFilter, SessionKind,
+    SessionMeta, SessionOrigin, SessionPage, Span, StartError, StartRun, Store, StoreError,
+    ToolShape,
 };
 use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
@@ -287,6 +288,16 @@ impl Store for FileStore {
             Ok(page.of(sessions))
         })
         .await
+    }
+
+    async fn session_origins(
+        &self,
+        tenant: &str,
+        kind: Option<SessionKind>,
+    ) -> Result<Vec<SessionOrigin>, StoreError> {
+        let tenant = tenant.to_string();
+        self.on_layout(move |layout, _| Ok(SessionOrigin::of(&layout.scan()?, &tenant, kind)))
+            .await
     }
 
     async fn delete_session(&self, id: &str) -> Result<bool, StoreError> {

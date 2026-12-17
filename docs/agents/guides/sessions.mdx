@@ -23,6 +23,8 @@ A session belongs to the project it was started in: the current directory when i
 dive session list --all --kind chat
 ```
 
+With `--json`, each session in the list carries who started it and where: `tenant`, `owner`, `deployment` and `environment`, the same fields `dive session show --json` prints.
+
 The other `dive session` commands take a session's id, so they work on any session from anywhere. `dive thread` still works as a hidden alias of `dive session` for one release.
 
 ## Read it

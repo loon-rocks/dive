@@ -1,6 +1,8 @@
 use anyhow::{bail, Result};
 use dive_core::files::{refs_in_text, BlobRef, BlobStore};
-use dive_core::store::{Entry, Page, RunMeta, SessionFilter, SessionKind, SessionMeta};
+use dive_core::store::{
+    Entry, Page, RunMeta, SessionFilter, SessionKind, SessionMeta, SessionOrigin,
+};
 use dive_core::Store;
 use serde::Serialize;
 
@@ -14,7 +16,10 @@ pub struct SessionSummary {
     pub title: String,
     pub message_count: u64,
     pub updated_at: i64,
+    pub tenant: String,
     pub owner: String,
+    pub deployment: String,
+    pub environment: String,
     pub agent: String,
     pub active: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -32,7 +37,10 @@ impl From<&SessionMeta> for SessionSummary {
             title: meta.title.clone(),
             message_count: meta.message_count,
             updated_at: meta.updated_at,
+            tenant: meta.tenant.clone(),
             owner: meta.owner.clone(),
+            deployment: meta.deployment.clone(),
+            environment: meta.environment.clone(),
             agent: meta.agent.clone(),
             active: meta.active_agent.clone(),
             plan: meta.plan.clone(),
@@ -87,6 +95,14 @@ pub async fn list(store: &dyn Store, filter: &SessionFilter, page: Page) -> Resu
 
 pub async fn list_in(store: &dyn Store, project: Option<&str>) -> Result<SessionList> {
     list(store, &in_project(project), Page::first(DEFAULT_PAGE)).await
+}
+
+pub async fn origins(
+    store: &dyn Store,
+    tenant: &str,
+    kind: Option<SessionKind>,
+) -> Result<Vec<SessionOrigin>> {
+    Ok(store.session_origins(tenant, kind).await?)
 }
 
 pub async fn show(store: &dyn Store, id: &str) -> Result<SessionDetail> {
@@ -284,12 +300,26 @@ pub(crate) mod tests {
         assert_eq!(listed["sessions"][0]["id"], json!(meta.id));
         assert_eq!(listed["sessions"][0]["kind"], "chat");
         assert_eq!(listed["sessions"][0]["messageCount"], 1);
+        assert_eq!(listed["sessions"][0]["tenant"], "local");
         assert_eq!(listed["sessions"][0]["owner"], "ada");
+        assert_eq!(listed["sessions"][0]["deployment"], "cli");
+        assert_eq!(listed["sessions"][0]["environment"], "local");
         assert_eq!(listed["sessions"][0]["agent"], "chat");
         assert!(listed["sessions"][0].get("updatedAt").is_some());
 
+        let found = serde_json::to_value(origins(&store, "local", None).await.unwrap()).unwrap();
+        assert_eq!(
+            found,
+            json!([{"deployment": "cli", "environment": "local", "lastUsed": meta.updated_at}])
+        );
+        assert!(origins(&store, "local", Some(SessionKind::Plan))
+            .await
+            .unwrap()
+            .is_empty());
+
         let shown = serde_json::to_value(show(&store, &meta.id).await.unwrap()).unwrap();
         assert_eq!(shown["title"], "Release notes");
+        assert_eq!(shown["deployment"], "cli");
         assert_eq!(shown["entries"].as_array().unwrap().len(), 3);
         assert_eq!(shown["runs"][0]["status"], "completed");
 

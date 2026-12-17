@@ -483,6 +483,13 @@ mod tests {
         ) -> Result<SessionPage, StoreError> {
             self.inner.list_sessions(filter, page).await
         }
+        async fn session_origins(
+            &self,
+            tenant: &str,
+            kind: Option<SessionKind>,
+        ) -> Result<Vec<SessionOrigin>, StoreError> {
+            self.inner.session_origins(tenant, kind).await
+        }
         async fn delete_session(&self, id: &str) -> Result<bool, StoreError> {
             self.inner.delete_session(id).await
         }

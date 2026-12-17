@@ -5,7 +5,8 @@ use crate::session::{self as ops, Clock};
 use dive_core::store::{
     check_batch, Answer, AnswerOutcome, Attachment, CancelOutcome, Claimed, Entry, FenceError,
     Lease, NewSession, Page, Question, Reaped, Renewal, RunEnded, RunMeta, SessionFilter,
-    SessionMeta, SessionPage, Span, StartError, StartRun, Store, StoreError, ToolShape,
+    SessionKind, SessionMeta, SessionOrigin, SessionPage, Span, StartError, StartRun, Store,
+    StoreError, ToolShape,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -142,6 +143,19 @@ impl Store for MemoryStore {
             .map(|held| held.meta.clone())
             .collect();
         Ok(page.of(sessions))
+    }
+
+    async fn session_origins(
+        &self,
+        tenant: &str,
+        kind: Option<SessionKind>,
+    ) -> Result<Vec<SessionOrigin>, StoreError> {
+        let inner = self.lock();
+        Ok(SessionOrigin::of(
+            inner.sessions.values().map(|held| &held.meta),
+            tenant,
+            kind,
+        ))
     }
 
     async fn delete_session(&self, id: &str) -> Result<bool, StoreError> {
