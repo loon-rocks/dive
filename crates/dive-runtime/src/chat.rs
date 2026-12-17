@@ -267,6 +267,7 @@ impl ChatStart {
             Some(evidence) => EvidenceAttachment::new(evidence),
             None => EvidenceAttachment::empty(),
         });
+        network.set_evidence(evidence.clone());
         let hosts: Vec<Arc<dyn AttachmentHost>> = vec![network.clone(), evidence.clone()];
         let mut sinks = vec![events.clone()];
         sinks.extend(hosts.iter().filter_map(|host| host.observer()));
@@ -495,10 +496,105 @@ impl ChatSession {
             .attachment(kind)
             .cloned()
             .with_context(|| format!("this session has no {kind} attachment"))?;
-        let result = host.act(action, input).await.map_err(anyhow::Error::msg);
+        let run = Arc::new(self.origin.open(self.events.clone(), None));
+        let acted = run.scope(host.act(action, input)).await;
         self.events.attachment_changed(host.kind(), &host.view());
+        if let Ok(acted) = &acted {
+            self.log_calls(&run, &acted.calls).await?;
+        }
         self.record_attachments().await?;
-        result
+        acted.map(|acted| acted.result).map_err(anyhow::Error::msg)
+    }
+
+    async fn start_writer(
+        &self,
+        meta: &SessionMeta,
+        run: &dive_core::run::Run,
+        input: Value,
+        cancel: Option<CancelHandle>,
+    ) -> std::result::Result<RunWriter, StartError> {
+        let start = StartRun {
+            run_id: run.id.to_string(),
+            session: meta.id.clone(),
+            kind: SessionKind::Chat,
+            holder: crate::writer::holder().to_string(),
+            token_expires_at: None,
+            resumable: false,
+            token: None,
+            started: RunStarted {
+                input,
+                identity: self.origin.identity().clone(),
+                trace_id: run.trace.as_ref().map(|trace| trace.trace_id.clone()),
+                plan: None,
+                synthetic: false,
+                catalog: None,
+            },
+        };
+        RunWriter::start_with(
+            self.store.clone(),
+            start,
+            cancel,
+            crate::writer::Batching::IMMEDIATE,
+            self.lease_timing,
+        )
+        .await
+    }
+
+    async fn log_calls(
+        &mut self,
+        run: &dive_core::run::Run,
+        calls: &[crate::attachment::Called],
+    ) -> Result<()> {
+        let Some(meta) = &self.session else {
+            return Ok(());
+        };
+        if calls.is_empty() {
+            return Ok(());
+        }
+        let mut entries = Vec::new();
+        for (at, called) in calls.iter().enumerate() {
+            let id = format!("act_{}_{at}", run.id);
+            entries.push(NewEntry::message(
+                &self.active,
+                dive_llm::types::ChatMessage::Assistant {
+                    content: None,
+                    tool_calls: vec![dive_llm::types::ToolCall {
+                        id: id.clone(),
+                        name: called.name.clone(),
+                        arguments: called.arguments.clone(),
+                    }],
+                    thinking: Vec::new(),
+                },
+            ));
+            entries.push(NewEntry::message(
+                &self.active,
+                dive_llm::types::ChatMessage::ToolResult {
+                    tool_call_id: id,
+                    content: called.result.clone(),
+                    is_error: false,
+                },
+            ));
+        }
+        let writer = match self.start_writer(meta, run, Value::Null, None).await {
+            Ok(writer) => writer,
+            Err(StartError::Busy { active_run }) => {
+                return Err(SessionBusy {
+                    session: meta.id.clone(),
+                    run: active_run,
+                }
+                .into())
+            }
+            Err(error) => return Err(error.into()),
+        };
+        for entry in &entries {
+            writer.push(entry.clone());
+        }
+        let usage = serde_json::to_value(run.usage()).ok();
+        writer
+            .finish(RunEnded::completed(None).with_usage(usage))
+            .await?;
+        self.history.extend(entries);
+        Ok(())
     }
 
     pub async fn set_active(&mut self, name: &str) -> Result<()> {
@@ -591,33 +687,12 @@ impl ChatSession {
         let mut persist_error = None;
         let writer = match &self.session {
             Some(meta) => {
-                let start = StartRun {
-                    run_id: run.id.to_string(),
-                    session: meta.id.clone(),
-                    kind: SessionKind::Chat,
-                    holder: crate::writer::holder().to_string(),
-                    token_expires_at: None,
-                    resumable: false,
-                    token: None,
-                    started: RunStarted {
-                        input: message
-                            .map(|message| Value::String(message.to_string()))
-                            .unwrap_or(Value::Null),
-                        identity: self.origin.identity().clone(),
-                        trace_id: run.trace.as_ref().map(|trace| trace.trace_id.clone()),
-                        plan: None,
-                        synthetic: false,
-                        catalog: None,
-                    },
-                };
-                let started = RunWriter::start_with(
-                    self.store.clone(),
-                    start,
-                    self.cancel.clone(),
-                    crate::writer::Batching::IMMEDIATE,
-                    self.lease_timing,
-                )
-                .await;
+                let input = message
+                    .map(|message| Value::String(message.to_string()))
+                    .unwrap_or(Value::Null);
+                let started = self
+                    .start_writer(meta, &run, input, self.cancel.clone())
+                    .await;
                 match started {
                     Ok(writer) => Some(writer),
                     Err(StartError::Busy { active_run }) => {
@@ -2307,5 +2382,210 @@ mod tests {
         )
         .await;
         assert!(refused.is_err());
+    }
+
+    fn verdict(passed: bool, reason: &str) -> ChatResponse {
+        ChatResponse {
+            structured: Some(json!({"verdict": passed, "reason": reason})),
+            ..text("")
+        }
+    }
+
+    async fn tool_edit(
+        dir: &std::path::Path,
+        saved: &str,
+        evidence: Evidence,
+        responses: Vec<ChatResponse>,
+    ) -> (Runtime, ChatSession) {
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        std::fs::write(dir.join("tools/word_count.yaml"), saved).unwrap();
+        let mut script = vec![text("It counts lines. Build it?")];
+        script.extend(responses);
+        let runtime = edit_runtime(dir, script);
+        let mut chat = runtime
+            .open_session(
+                SessionOpen {
+                    draft: Some(Start::Edit {
+                        items: Vec::new(),
+                        evidence: Some(Box::new(evidence)),
+                    }),
+                    root: Some(dir.to_path_buf()),
+                    ..Default::default()
+                },
+                Arc::new(NullSink),
+                PipelineHooks::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        chat.begin().await.unwrap();
+        (runtime, chat)
+    }
+
+    fn put_tool(chat: &ChatSession, yaml: &str) {
+        chat.network()
+            .unwrap()
+            .draft
+            .lock()
+            .unwrap()
+            .network
+            .put_draft(
+                ArtifactKind::Tool,
+                "word_count",
+                yaml.to_string(),
+                Vec::new(),
+            )
+            .unwrap();
+    }
+
+    async fn reopen(runtime: &Runtime, dir: &std::path::Path, chat: &ChatSession) -> ChatSession {
+        open(
+            runtime,
+            dir,
+            SessionOpen {
+                session: Some(chat.session().unwrap().id.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_test_action_runs_the_evidence_judges_the_answer_and_a_reopen_keeps_the_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, mut chat) = tool_edit(
+            dir.path(),
+            WORD_COUNT,
+            word_count_evidence(),
+            vec![verdict(false, "It printed a line count, not 3.")],
+        )
+        .await;
+        put_tool(
+            &chat,
+            "name: word_count\ndescription: Counts words\nkind: exec\ncommand: echo\nargs: ['lines']\noutput: text\n",
+        );
+
+        let tested = chat
+            .act(
+                NETWORK_ATTACHMENT,
+                crate::workbench::attachment::TEST,
+                json!({}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tested["passed"], json!(false), "{tested}");
+        assert_eq!(tested["errored"], json!(false), "{tested}");
+        assert_eq!(tested["entry"], json!("word_count"));
+        assert_eq!(tested["judge"], json!("judge"));
+        assert_eq!(tested["reason"], json!("It printed a line count, not 3."));
+        assert!(tested["answer"].as_str().unwrap().contains("lines"));
+
+        let check = |view: crate::workbench::network::NetworkView| {
+            let last = view.tests.last().cloned().expect("a test run");
+            assert!(!last.passed);
+            assert!(last.entry.ends_with("word_count"), "{}", last.entry);
+            assert_eq!(last.message, json!({"text": "one two three"}).to_string());
+            assert_eq!(
+                last.reason.as_deref(),
+                Some("It printed a line count, not 3.")
+            );
+            assert!(!view.tested);
+            assert!(view.testing.is_none());
+            let node = view
+                .nodes
+                .iter()
+                .find(|node| node.name == "word_count")
+                .unwrap();
+            assert_eq!(node.status, crate::workbench::network::NodeStatus::Failed);
+        };
+        check(chat.network().unwrap().network());
+        let names: Vec<String> = chat
+            .history()
+            .iter()
+            .filter_map(|entry| match &entry.body {
+                dive_core::store::EntryBody::Message {
+                    message: dive_llm::types::ChatMessage::Assistant { tool_calls, .. },
+                } => tool_calls.first().map(|call| call.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                crate::workbench::artifact::TEST_NETWORK,
+                crate::workbench::artifact::FAIL_TEST
+            ]
+        );
+
+        let reopened = reopen(&runtime, dir.path(), &chat).await;
+        check(reopened.network().unwrap().network());
+        assert_eq!(reopened.history().len(), chat.history().len());
+        let sections = (reopened.conversation().context.as_ref().unwrap())("network_editor");
+        assert!(
+            sections
+                .iter()
+                .any(|section| section.contains("It failed because: It printed a line count")),
+            "{sections:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_test_that_errors_fails_without_a_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_runtime, mut chat) =
+            tool_edit(dir.path(), WORD_COUNT, word_count_evidence(), Vec::new()).await;
+        put_tool(
+            &chat,
+            "name: word_count\ndescription: Counts words\nkind: exec\ncommand: sh\nargs: ['-c', 'exit 3']\n",
+        );
+        let tested = chat
+            .act(
+                NETWORK_ATTACHMENT,
+                crate::workbench::attachment::TEST,
+                json!({}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tested["passed"], json!(false), "{tested}");
+        assert_eq!(tested["errored"], json!(true), "{tested}");
+        assert_eq!(tested["judge"], Value::Null);
+        assert_eq!(tested["reason"], Value::Null);
+        let view = chat.network().unwrap().network();
+        assert!(!view.tests.last().unwrap().passed);
+        assert!(!view.tested);
+    }
+
+    #[tokio::test]
+    async fn a_test_with_a_missing_secret_runs_nothing_and_a_reopen_still_waits_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("ran");
+        let saved = format!(
+            "version: 3\nname: word_count\ndescription: Counts words\nkind: exec\ncommand: sh\nargs: ['-c', 'touch \"$MARK\"']\nenv:\n  MARK: \"{}\"\n  KEY: \"${{DIVE_T_ACT_TEST_KEY}}\"\n",
+            mark.display()
+        );
+        let (runtime, mut chat) =
+            tool_edit(dir.path(), &saved, word_count_evidence(), Vec::new()).await;
+        put_tool(&chat, &format!("{saved}output: text\n"));
+        let tested = chat
+            .act(
+                NETWORK_ATTACHMENT,
+                crate::workbench::attachment::TEST,
+                json!({}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tested["status"], json!("missing_secrets"), "{tested}");
+        assert_eq!(tested["passed"], json!(false));
+        assert_eq!(
+            tested["missing_secrets"][0]["name"],
+            json!("DIVE_T_ACT_TEST_KEY")
+        );
+        assert!(!mark.exists(), "nothing ran");
+        assert!(chat.network().unwrap().network().waiting_on_secrets);
+
+        let reopened = reopen(&runtime, dir.path(), &chat).await;
+        let view = reopened.network().unwrap().network();
+        assert!(view.waiting_on_secrets);
+        assert!(view.tests.is_empty());
     }
 }

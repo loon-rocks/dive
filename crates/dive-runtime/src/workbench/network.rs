@@ -338,6 +338,7 @@ pub struct TestRun {
     pub passed: bool,
     pub ran: Vec<String>,
     pub answer: String,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -967,9 +968,7 @@ impl Network {
             return false;
         };
         last.passed = false;
-        if !reason.is_empty() {
-            last.answer = format!("{} (failed: {reason})", last.answer);
-        }
+        last.reason = (!reason.is_empty()).then(|| reason.to_string());
         self.untest();
         self.mark_failed(nodes);
         true
@@ -1206,6 +1205,9 @@ impl Network {
                 test.ran.join(", "),
                 test.answer
             ));
+            if let Some(reason) = &test.reason {
+                section.push_str(&format!("It failed because: {reason}\n"));
+            }
             if !self.tested() {
                 section.push_str(
                     "The network changed after that test; test it again before saving.\n",
@@ -1555,6 +1557,7 @@ mod tests {
             passed: true,
             ran: vec!["release_desk".into(), "plan__release_digest".into()],
             answer: "ok".into(),
+            reason: None,
         });
         assert!(network.tested());
         assert_eq!(

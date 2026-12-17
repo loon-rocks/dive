@@ -209,6 +209,7 @@ impl<'a> Replay<'a> {
                     passed: result["passed"].as_bool().unwrap_or(false),
                     ran: strings(&result["ran"]),
                     answer: result["answer"].as_str().unwrap_or_default().to_string(),
+                    reason: None,
                 });
             }
             artifact::FAIL_TEST => {
