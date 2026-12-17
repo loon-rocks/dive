@@ -1,0 +1,1 @@
+An edited {kind} was tested on the state's input and gave the state's answer. Does the answer meet the state's success line? The state's before, when present, is what the same call returned or the error it stopped with before the edit.

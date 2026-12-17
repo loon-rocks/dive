@@ -12,6 +12,28 @@ pub use dive_core::store::{
 
 pub const THREAD_KINDS: &[&str] = &[NETWORK_ATTACHMENT, EVIDENCE_ATTACHMENT];
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Called {
+    pub name: String,
+    pub arguments: Value,
+    pub result: Value,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Acted {
+    pub result: Value,
+    pub calls: Vec<Called>,
+}
+
+impl From<Value> for Acted {
+    fn from(result: Value) -> Self {
+        Self {
+            result,
+            calls: Vec::new(),
+        }
+    }
+}
+
 #[async_trait]
 pub trait AttachmentHost: Send + Sync {
     fn kind(&self) -> &'static str;
@@ -48,7 +70,7 @@ pub trait AttachmentHost: Send + Sync {
 
     fn record(&self) -> Attachment;
 
-    async fn act(&self, action: &str, input: Value) -> Result<Value, String>;
+    async fn act(&self, action: &str, input: Value) -> Result<Acted, String>;
 
     fn as_any(&self) -> &dyn Any;
 }
@@ -150,7 +172,7 @@ mod tests {
             Attachment::new(NETWORK_ATTACHMENT)
         }
 
-        async fn act(&self, action: &str, _input: Value) -> Result<Value, String> {
+        async fn act(&self, action: &str, _input: Value) -> Result<Acted, String> {
             Err(format!("no action {action}"))
         }
 
@@ -193,7 +215,7 @@ mod tests {
             Attachment::new(EVIDENCE_ATTACHMENT)
         }
 
-        async fn act(&self, action: &str, _input: Value) -> Result<Value, String> {
+        async fn act(&self, action: &str, _input: Value) -> Result<Acted, String> {
             Err(format!("no action {action}"))
         }
 

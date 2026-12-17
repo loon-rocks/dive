@@ -802,24 +802,56 @@ pub(crate) fn network_preview(
     TestRunPreview::network(&entry, runs, purpose, &shown, &tools, secrets.to_vec())
 }
 
-pub async fn test_network(
+pub struct TestCase {
+    pub node: network::Node,
+    pub message: String,
+    pub input: Value,
+    network: Network,
+    shown: Value,
+    secrets: Vec<String>,
+}
+
+pub enum Prepared {
+    Ready(Box<TestCase>),
+    MissingSecrets(Value),
+}
+
+pub struct Tested {
+    pub run: TestRun,
+    pub steps: Vec<String>,
+}
+
+impl Tested {
+    pub fn report(&self) -> Value {
+        let mut report = json!({
+            "passed": self.run.passed,
+            "ran": self.run.ran,
+            "answer": self.run.answer,
+        });
+        if !self.steps.is_empty() {
+            report["steps"] = json!(self.steps);
+        }
+        report
+    }
+}
+
+pub async fn prepare_test(
     draft: &SharedDraft,
     pipeline: &Pipeline,
-    tester: &Tester,
     tx: &UnboundedSender<WorkbenchEvent>,
     input: &Value,
-) -> ToolOutcome {
+) -> Result<Prepared, String> {
     let network = draft.lock().unwrap().network.clone();
     let missing = network.missing();
     if !missing.is_empty() {
-        return error(format!(
+        return Err(format!(
             "not every node is drafted yet: {}",
             missing.join(", ")
         ));
     }
     let broken = network.with_problems();
     if !broken.is_empty() {
-        return error(format!(
+        return Err(format!(
             "fix these drafts before testing: {}",
             broken.join(" | ")
         ));
@@ -831,7 +863,7 @@ pub async fn test_network(
         .find(|node| node.names(&entry))
         .cloned()
     else {
-        return error(format!(
+        return Err(format!(
             "`entry` must name an agent or plan in the network, not '{entry}'"
         ));
     };
@@ -841,7 +873,7 @@ pub async fn test_network(
         _ => json!({}),
     };
     if node.kind == ArtifactKind::Agent && message.trim().is_empty() {
-        return error("`message` is required to test an agent");
+        return Err("`message` is required to test an agent".to_string());
     }
     let own: Vec<String> = network
         .nodes
@@ -855,37 +887,56 @@ pub async fn test_network(
         &own,
     )
     .await;
-    let needed_names: Vec<String> = needed.iter().map(|secret| secret.name.clone()).collect();
+    let secrets: Vec<String> = needed.iter().map(|secret| secret.name.clone()).collect();
     if let Some(report) = wait_for_secrets(draft, pipeline, tx, needed) {
-        return outcome(report, false);
+        return Ok(Prepared::MissingSecrets(report));
     }
-    let preview = network_preview(&network, &node, input, &needed_names);
-    if let Err(refusal) = ask_yes(
-        pipeline,
-        tx,
-        "test_network",
-        preview.prompt(),
-        "run",
-        Some(dive_core::pipeline::AskDetail::TestRun(preview)),
-    )
-    .await
-    {
-        return error(format!("not tested: {refusal}"));
-    }
+    Ok(Prepared::Ready(Box::new(TestCase {
+        node,
+        message,
+        input: plan_input,
+        network,
+        shown: input.clone(),
+        secrets,
+    })))
+}
+
+pub async fn run_test(
+    draft: &SharedDraft,
+    pipeline: &Pipeline,
+    tester: &Tester,
+    tx: &UnboundedSender<WorkbenchEvent>,
+    case: &TestCase,
+) -> Result<Tested, String> {
+    let TestCase {
+        node,
+        message,
+        input: plan_input,
+        network,
+        ..
+    } = case;
+    let base = match node.kind {
+        ArtifactKind::Agent => Some(
+            tester
+                .get()
+                .ok_or("network tests need the workbench conversation")?,
+        ),
+        _ => None,
+    };
     draft.lock().unwrap().network.start_test(&node.name);
     publish(draft, tx);
     let asking = pipeline
         .clone()
         .with_interlocutor(interlocutor_for(pipeline, tx));
     let steps = Arc::new(crate::run_trace::StepLog::default());
-    let mut overlaid = network::overlay(&asking, &network);
+    let mut overlaid = network::overlay(&asking, network);
     overlaid.events = Arc::new(dive_core::TeeSink::new(vec![
         overlaid.events.clone(),
         steps.clone(),
     ]));
     let over = Arc::new(overlaid);
-    let run = match node.kind {
-        ArtifactKind::Tool => {
+    let run = match (node.kind, base) {
+        (ArtifactKind::Tool, _) => {
             let called = over
                 .registry
                 .invoke(&node.catalog_name(), plan_input.clone())
@@ -903,19 +954,14 @@ pub async fn test_network(
                 passed,
                 ran: vec![node.catalog_name()],
                 answer,
+                reason: None,
             }
         }
-        ArtifactKind::Agent => {
-            let Some(base) = tester.get() else {
-                return error("network tests need the workbench conversation");
-            };
-            if message.trim().is_empty() {
-                return error("`message` is required to test an agent");
-            }
+        (ArtifactKind::Agent, Some(base)) => {
             let mut conversation = base.clone();
             conversation.agents = Arc::new(dive_core::agent::doc::AgentSet::layered(
                 base.agents.iter().collect(),
-                vec![network::network_agents(&network)],
+                vec![network::network_agents(network)],
             ));
             let toolbox =
                 AgentToolbox::new(over.registry.clone(), over.clone(), over.plans.to_vec());
@@ -930,7 +976,7 @@ pub async fn test_network(
             conversation.events = Arc::new(NullSink);
             let turn = tokio::time::timeout(
                 TEST_LIMIT,
-                conversation.run_turn(&[], &node.runtime_name(), &message),
+                conversation.run_turn(&[], &node.runtime_name(), message),
             )
             .await
             .unwrap_or_else(|_| {
@@ -946,6 +992,7 @@ pub async fn test_network(
                     passed: true,
                     ran: ran_in(&turn.entries, &turn.tools_used),
                     answer: turn.text,
+                    reason: None,
                 },
                 Err(failure) => TestRun {
                     entry: node.name.clone(),
@@ -953,6 +1000,7 @@ pub async fn test_network(
                     passed: false,
                     ran: Vec::new(),
                     answer: failure.to_string(),
+                    reason: None,
                 },
             }
         }
@@ -976,21 +1024,53 @@ pub async fn test_network(
                 passed: !call.is_error,
                 ran: vec![node.catalog_name()],
                 answer: serde_json::to_string(&call.result).unwrap_or_default(),
+                reason: None,
             }
         }
     };
-    let mut report = json!({
-        "passed": run.passed,
-        "ran": run.ran,
-        "answer": run.answer,
-        "note": "passed means it ran without an error; judge the answer against the restate, and call workbench__fail_test when it falls short. `steps` lists every plan step that ran, nested plans included, with which branch each gate took and the start of each result: read it to find where the answer went wrong",
-    });
-    let steps = steps.lines();
-    if !steps.is_empty() {
-        report["steps"] = json!(steps);
-    }
+    Ok(Tested {
+        run,
+        steps: steps.lines(),
+    })
+}
+
+pub fn record_test(draft: &SharedDraft, tx: &UnboundedSender<WorkbenchEvent>, run: TestRun) {
     draft.lock().unwrap().network.record_test(run);
     publish(draft, tx);
+}
+
+pub async fn test_network(
+    draft: &SharedDraft,
+    pipeline: &Pipeline,
+    tester: &Tester,
+    tx: &UnboundedSender<WorkbenchEvent>,
+    input: &Value,
+) -> ToolOutcome {
+    let case = match prepare_test(draft, pipeline, tx, input).await {
+        Ok(Prepared::Ready(case)) => case,
+        Ok(Prepared::MissingSecrets(report)) => return outcome(report, false),
+        Err(refusal) => return error(refusal),
+    };
+    let preview = network_preview(&case.network, &case.node, &case.shown, &case.secrets);
+    if let Err(refusal) = ask_yes(
+        pipeline,
+        tx,
+        "test_network",
+        preview.prompt(),
+        "run",
+        Some(dive_core::pipeline::AskDetail::TestRun(preview)),
+    )
+    .await
+    {
+        return error(format!("not tested: {refusal}"));
+    }
+    let tested = match run_test(draft, pipeline, tester, tx, &case).await {
+        Ok(tested) => tested,
+        Err(refusal) => return error(refusal),
+    };
+    let mut report = tested.report();
+    report["note"] = json!("passed means it ran without an error; judge the answer against the restate, and call workbench__fail_test when it falls short. `steps` lists every plan step that ran, nested plans included, with which branch each gate took and the start of each result: read it to find where the answer went wrong");
+    record_test(draft, tx, tested.run);
     outcome(report, false)
 }
 

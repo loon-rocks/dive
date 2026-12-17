@@ -3,7 +3,8 @@ use super::event::{GateKind, WorkbenchEvent};
 use super::network::NetworkView;
 use super::runner::{DebugControls, UiDecision};
 use super::tools::{DraftState, SharedDraft};
-use crate::attachment::{AttachmentHost, NETWORK_ATTACHMENT, PLAN_ATTACHMENT};
+use crate::attachment::{Acted, AttachmentHost, NETWORK_ATTACHMENT, PLAN_ATTACHMENT};
+use crate::evidence::EvidenceAttachment;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use dive_core::agent::conversation::Conversation;
@@ -18,13 +19,15 @@ use serde_json::Value;
 use std::any::Any;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 pub const SAVE: &str = "save";
 
 pub const DISCARD: &str = "discard";
+
+pub const TEST: &str = "test";
 
 pub const OPENED: &str = "opened";
 
@@ -97,6 +100,7 @@ pub struct NetworkAttachment {
     lifecycle: Arc<Mutex<Lifecycle>>,
     opened: Mutex<Vec<(ArtifactKind, String)>>,
     loaded: Arc<AtomicBool>,
+    evidence: OnceLock<Arc<EvidenceAttachment>>,
 }
 
 impl NetworkAttachment {
@@ -144,7 +148,25 @@ impl NetworkAttachment {
             lifecycle: Arc::new(Mutex::new(Lifecycle::default())),
             opened: Mutex::new(Vec::new()),
             loaded,
+            evidence: OnceLock::new(),
         })
+    }
+
+    pub fn set_evidence(&self, evidence: Arc<EvidenceAttachment>) {
+        let _ = self.evidence.set(evidence);
+    }
+
+    pub async fn test(&self, input: &Value) -> Result<Acted, String> {
+        let evidence = self.evidence.get().and_then(|host| host.evidence());
+        super::verdict::test(
+            &self.draft,
+            &self.pipeline,
+            &self.tester,
+            &self.tx,
+            evidence.as_ref(),
+            input,
+        )
+        .await
     }
 
     pub fn unloaded(self) -> Self {
@@ -462,7 +484,7 @@ impl AttachmentHost for NetworkAttachment {
         record
     }
 
-    async fn act(&self, action: &str, input: Value) -> Result<Value, String> {
+    async fn act(&self, action: &str, input: Value) -> Result<Acted, String> {
         match action {
             SAVE => {
                 let skip = input["skip"]
@@ -477,11 +499,16 @@ impl AttachmentHost for NetworkAttachment {
                     .unwrap_or_default();
                 self.save(input["scope"].as_str(), skip)
                     .await
-                    .map(|saved| serde_json::to_value(saved).unwrap_or_default())
+                    .map(|saved| serde_json::to_value(saved).unwrap_or_default().into())
             }
-            DISCARD => Ok(self.discard().map(Value::String).unwrap_or(Value::Null)),
+            DISCARD => Ok(self
+                .discard()
+                .map(Value::String)
+                .unwrap_or(Value::Null)
+                .into()),
+            TEST => self.test(&input).await,
             other => Err(format!(
-                "the network attachment has no '{other}' action (it has {SAVE} and {DISCARD})"
+                "the network attachment has no '{other}' action (it has {SAVE}, {DISCARD} and {TEST})"
             )),
         }
     }

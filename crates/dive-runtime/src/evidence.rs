@@ -578,7 +578,7 @@ impl AttachmentHost for EvidenceAttachment {
             .unwrap_or_else(|| Attachment::new(EVIDENCE_ATTACHMENT))
     }
 
-    async fn act(&self, action: &str, _input: Value) -> Result<Value, String> {
+    async fn act(&self, action: &str, _input: Value) -> Result<crate::attachment::Acted, String> {
         Err(format!(
             "the evidence attachment is read-only; it has no '{action}' action"
         ))
