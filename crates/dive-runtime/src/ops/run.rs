@@ -851,10 +851,32 @@ struct Follow {
     session: String,
     run: String,
     cursor: u64,
-    pending: VecDeque<Entry>,
+    pending: VecDeque<Followed>,
     done: bool,
     poll: Duration,
     first: bool,
+    asking: Option<Question>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Followed {
+    Entry(Box<Entry>),
+    Suspended(Question),
+}
+
+fn asked(entry: &Entry) -> Option<Question> {
+    let EntryBody::Ask { question } = &entry.body else {
+        return None;
+    };
+    Some(Question {
+        path: entry.path.clone(),
+        prompt: question["prompt"].as_str().unwrap_or_default().to_string(),
+        schema: question.get("schema").cloned().unwrap_or(Value::Null),
+        default: question
+            .get("default")
+            .filter(|value| !value.is_null())
+            .cloned(),
+    })
 }
 
 pub fn follow(
@@ -863,6 +885,22 @@ pub fn follow(
     after: Option<u64>,
     poll: Duration,
 ) -> impl Stream<Item = Result<Entry, StoreError>> + Send + 'static {
+    use futures::StreamExt;
+    follow_run(store, run, after, poll).filter_map(|item| async move {
+        match item {
+            Ok(Followed::Entry(entry)) => Some(Ok(*entry)),
+            Ok(Followed::Suspended(_)) => None,
+            Err(error) => Some(Err(error)),
+        }
+    })
+}
+
+pub fn follow_run(
+    store: Arc<dyn Store>,
+    run: &RunMeta,
+    after: Option<u64>,
+    poll: Duration,
+) -> impl Stream<Item = Result<Followed, StoreError>> + Send + 'static {
     let state = Follow {
         store,
         session: run.session.clone(),
@@ -872,19 +910,25 @@ pub fn follow(
         done: false,
         poll,
         first: true,
+        asking: run
+            .asking
+            .clone()
+            .filter(|_| run.status == RunStatus::Suspended),
     };
     futures::stream::unfold(state, |mut state| async move {
         loop {
-            if let Some(entry) = state.pending.pop_front() {
-                if matches!(entry.body, EntryBody::RunEnded(_)) {
+            if let Some(item) = state.pending.pop_front() {
+                if matches!(&item, Followed::Entry(entry) if matches!(entry.body, EntryBody::RunEnded(_)))
+                {
                     state.done = true;
                 }
-                return Some((Ok(entry), state));
+                return Some((Ok(item), state));
             }
             if state.done {
                 return None;
             }
-            if !state.first {
+            let first = state.first;
+            if !first {
                 tokio::time::sleep(state.poll).await;
             }
             state.first = false;
@@ -894,11 +938,21 @@ pub fn follow(
                 .await
             {
                 Ok(entries) => {
+                    let mut last = None;
                     for entry in entries {
                         state.cursor = state.cursor.max(entry.seq);
                         if entry.run_id == state.run {
-                            state.pending.push_back(entry);
+                            last = Some(asked(&entry));
+                            state.pending.push_back(Followed::Entry(Box::new(entry)));
                         }
+                    }
+                    let waiting = match last {
+                        Some(question) => question,
+                        None if first => state.asking.take(),
+                        None => None,
+                    };
+                    if let Some(question) = waiting {
+                        state.pending.push_back(Followed::Suspended(question));
                     }
                 }
                 Err(error) => {

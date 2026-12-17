@@ -226,6 +226,13 @@ pub fn answer(
     answer: &Answer,
     now: i64,
 ) -> Result<Entry, AnswerOutcome> {
+    if answer
+        .jti
+        .as_ref()
+        .is_some_and(|jti| run.answer_jtis.contains(jti))
+    {
+        return Err(AnswerOutcome::JtiUsed);
+    }
     let waiting = run.status == RunStatus::Suspended
         && session.active_run.as_deref() == Some(run.id.as_str())
         && session.lease_holder.is_none();
@@ -239,6 +246,9 @@ pub fn answer(
     run.asking = None;
     if answer.token.is_some() {
         run.token = answer.token.clone();
+    }
+    if let Some(jti) = &answer.jti {
+        run.answer_jtis.push(jti.clone());
     }
     session.updated_at = session.updated_at.max(now);
     Ok(answer_entry(&run.id, last_seq + 1, now, answer))

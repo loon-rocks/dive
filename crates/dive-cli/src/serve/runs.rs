@@ -1,5 +1,6 @@
 use super::auth::{Caller, Claims};
 use super::error::{ErrorBody, ServeError};
+use super::plans::{valid_jti, MAX_JTI};
 use super::AppState;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
@@ -62,9 +63,9 @@ impl From<Question> for QuestionBody {
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct AnswerBody {
-    #[schema(example = "step:approve")]
+    #[schema(value_type = String, required = true, example = "step:approve")]
     pub path: Option<String>,
-    #[schema(value_type = Option<Object>)]
+    #[schema(value_type = Value, required = true, example = json!({"ok": true}))]
     pub answer: Option<Value>,
 }
 
@@ -176,7 +177,7 @@ pub async fn cancel(
         (status = 401, description = "invalid_token", body = ErrorBody),
         (status = 403, description = "forbidden", body = ErrorBody),
         (status = 404, description = "not_found", body = ErrorBody),
-        (status = 409, description = "not_asking", body = ErrorBody),
+        (status = 409, description = "not_asking when the run isn't waiting for an answer to `path`, or idempotency_violation when the token's jti started a run or brought an earlier answer", body = ErrorBody),
         (status = 422, description = "invalid_input", body = ErrorBody),
     )
 )]
@@ -193,10 +194,43 @@ pub async fn answer(
             "only the user who started a run can answer it".into(),
         ));
     }
-    if claims.jti.as_deref() != Some(run.as_str()) {
-        return Err(ServeError::Forbidden(
-            "an answer brings a fresh run token whose jti is the run's id".into(),
-        ));
+    let plan = state
+        .store
+        .get_session(&meta.session)
+        .await?
+        .and_then(|session| session.plan);
+    match (claims.plan.as_deref(), plan.as_deref()) {
+        (Some(claimed), Some(plan)) if claimed == plan => {}
+        (Some(claimed), Some(plan)) => {
+            return Err(ServeError::Forbidden(format!(
+                "the token answers plan '{claimed}', not '{plan}'"
+            )))
+        }
+        (Some(_), None) => {
+            return Err(ServeError::NotAsking(format!(
+                "run {run} isn't a plan run, so it never waits for an answer"
+            )))
+        }
+        (None, _) => {
+            return Err(ServeError::Forbidden(
+                "the token has no plan claim, so it can't answer a run".into(),
+            ))
+        }
+    }
+    let jti = claims
+        .jti
+        .clone()
+        .ok_or_else(|| ServeError::InvalidToken("an answer token needs a jti".into()))?;
+    if !valid_jti(&jti) {
+        return Err(ServeError::InvalidToken(format!(
+            "a jti is 1 to {MAX_JTI} letters, digits, `-`, `_`, `.` or `~`"
+        )));
+    }
+    if jti == meta.id
+        || meta.answer_jtis.contains(&jti)
+        || state.store.get_run(&jti).await?.is_some()
+    {
+        return Err(ServeError::JtiTaken);
     }
     let Json(request) =
         request.map_err(|rejection| ServeError::BadRequest(rejection.body_text()))?;
@@ -229,6 +263,7 @@ pub async fn answer(
         by: claims.sub.clone(),
         value,
         token: Some(SealedToken::new(caller.token.clone())),
+        jti: Some(jti),
     };
     match state.store.answer(&run, &answer).await? {
         AnswerOutcome::Queued => {}
@@ -238,6 +273,7 @@ pub async fn answer(
             )))
         }
         AnswerOutcome::OtherQuestion(asking) => return Err(not_this_question(&run, &asking)),
+        AnswerOutcome::JtiUsed => return Err(ServeError::JtiTaken),
     }
     let resumer = Arc::clone(&state);
     tokio::spawn(async move { resumer.resume_queued().await });

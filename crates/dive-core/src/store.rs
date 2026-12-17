@@ -451,6 +451,8 @@ pub struct RunMeta {
     pub token: Option<SealedToken>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asking: Option<Question>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answer_jtis: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -469,6 +471,7 @@ pub struct Answer {
     pub by: String,
     pub value: Value,
     pub token: Option<SealedToken>,
+    pub jti: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -476,6 +479,7 @@ pub enum AnswerOutcome {
     Queued,
     NotAsking,
     OtherQuestion(String),
+    JtiUsed,
 }
 
 #[derive(Debug, Clone)]
@@ -582,6 +586,7 @@ impl StartRun {
             lost: 0,
             token: self.token.clone().filter(|_| self.resumable),
             asking: None,
+            answer_jtis: Vec::new(),
         }
     }
 

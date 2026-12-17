@@ -16,9 +16,9 @@ Every request to `dive serve` except `/healthz`, `/readyz`, `/openapi.json` and 
 | `sub` | Present. It becomes the owner of the session a start creates. |
 | `tenant` | Present. It's stamped on the session, and every read checks it. |
 | `scope` | Space-separated scopes, such as `plans:read runs:read runs:cancel`. |
-| `plan` | On a start, equals the plan in the path. |
+| `plan` | On a start, equals the plan in the path. On an answer, equals the run's plan. |
 | `session` | On a [chat turn](/serve/chat#turn-tokens), equals the request's `conversation`. |
-| `jti` | On a start or a chat turn, not used by any earlier run: 1 to 128 letters, digits, `-`, `_`, `.` or `~`. It becomes the run's id. |
+| `jti` | On a start or a chat turn, not used by any earlier run: 1 to 128 letters, digits, `-`, `_`, `.` or `~`. It becomes the run's id. On an answer, the same form, and neither a run's id nor the `jti` of an earlier answer to the run. |
 
 ```json Start token
 {
@@ -39,6 +39,7 @@ Every request to `dive serve` except `/healthz`, `/readyz`, `/openapi.json` and 
 | --- | --- |
 | `GET /v1/plans`, `GET /v1/plans/{plan}` | `plans:read` |
 | `POST /v1/plans/{plan}/runs` | A `plan` claim equal to `{plan}`, and an unused `jti` |
+| `POST /v1/runs/{run}/answers` | The run starter's `sub`, a `plan` claim equal to the run's plan, and an unused `jti` |
 | `GET /v1/runs/{run}`, `GET /v1/runs/{run}/entries` | `runs:read` |
 | `POST /v1/runs/{run}/cancel` | `runs:cancel` |
 | `GET /v1/models` | `models:read` |
@@ -65,7 +66,7 @@ A start whose `jti` already started a run gets `409 idempotency_violation`, with
 
 ## Where the token goes
 
-Dive keeps a start's token with the run while it runs, in the run's record in the [session store](/reference/data-directory#sessions-and-runs), so a run that another process resumes after a shutdown or crash still has it. An [answer](/serve/api#answer-a-question) to a suspended run brings a fresh token with the run's id as its `jti`, which replaces the stored one. The token is removed from the record when the run ends; until then, anyone who can read the store can read it. Its [`http` tools](/tools/guides/call-your-app) send it to your app as `Authorization: Bearer <token>`, but only to the origins in `[http].token_origins` and never across a redirect. It never reaches prompts, tool arguments, entries, logs or exec tool environments.
+Dive keeps a start's token with the run while it runs, in the run's record in the [session store](/reference/data-directory#sessions-and-runs), so a run that another process resumes after a shutdown or crash still has it. An [answer](/serve/api#answer-a-question) to a suspended run brings a fresh token, with the run's plan and a `jti` of its own, which replaces the stored one. The token is removed from the record when the run ends; until then, anyone who can read the store can read it. Its [`http` tools](/tools/guides/call-your-app) send it to your app as `Authorization: Bearer <token>`, but only to the origins in `[http].token_origins` and never across a redirect. It never reaches prompts, tool arguments, entries, logs or exec tool environments.
 
 ## Development tokens
 

@@ -3,20 +3,16 @@
     "schemas": {
       "AnswerBody": {
         "properties": {
-          "answer": {
-            "type": [
-              "object",
-              "null"
-            ]
-          },
+          "answer": {},
           "path": {
             "example": "step:approve",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           }
         },
+        "required": [
+          "path",
+          "answer"
+        ],
         "type": "object"
       },
       "CatalogList": {
@@ -1801,7 +1797,7 @@
                 }
               }
             },
-            "description": "not_asking"
+            "description": "not_asking when the run isn't waiting for an answer to `path`, or idempotency_violation when the token's jti started a run or brought an earlier answer"
           },
           "422": {
             "content": {
