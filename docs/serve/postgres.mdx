@@ -63,6 +63,16 @@ grant select, insert on entries, spans to dive_app;
 grant select on _sqlx_migrations to dive_app;
 ```
 
+Deleting a session also deletes its runs, entries and spans through the foreign keys, so `delete` on `sessions` is the only delete the role needs.
+
+Outside `dive serve`, a process on a shared store has to say who it is: `dive` and the desktop app refuse to open a Postgres store until `[identity].user` and `[identity].tenant` are set, so every session they write names its owner.
+
+```toml
+[identity]
+user = "you@example.com"
+tenant = "acme"
+```
+
 ## How it behaves
 
 - **Leases use the database's clock.** A run's lease expires 30 seconds after its last renewal by Postgres's `now()`, so replicas with drifting clocks agree on which runs have stopped.
