@@ -49,7 +49,7 @@ Every call also carries:
 | --- | --- |
 | `Idempotency-Key` | The same on every retry of the call. Use it to make a write happen once. |
 | `Dive-Run-Id` | The run's id, which is the start token's `jti`. |
-| `Dive-Call-Path` | Where in the run the call was made, such as `step:E3` or `call:toolu_01`. |
+| `Dive-Call-Path` | Where in the run the call was made, such as `step:E3` for a plan step or `step:E3/round:1/call:0` / `agent:chat/round:1/call:0` for an agent tool call. |
 | `traceparent` | The tool call's span, when the run has a trace. |
 
 ## Answer from your app
