@@ -144,34 +144,39 @@ impl PgStore {
             .fetch_one(&self.pool)
             .await
             .map_err(db)?;
-        let mut grants = Vec::new();
-        for (table, privileges) in SESSION_GRANTS {
-            for privilege in privileges {
-                let granted: bool = sqlx::query_scalar("select has_table_privilege($1, $2)")
-                    .bind(table)
-                    .bind(*privilege)
-                    .fetch_one(&self.pool)
-                    .await
-                    .map_err(db)?;
-                if !granted {
-                    grants.push((table, *privilege));
-                }
-            }
-        }
-        for (sequence, privileges) in SESSION_SEQUENCE_GRANTS {
-            for privilege in privileges {
-                let granted: bool = sqlx::query_scalar("select has_sequence_privilege($1, $2)")
-                    .bind(sequence)
-                    .bind(*privilege)
-                    .fetch_one(&self.pool)
-                    .await
-                    .map_err(db)?;
-                if !granted {
-                    grants.push((sequence, *privilege));
-                }
-            }
-        }
+        let mut grants = self
+            .missing_privileges("select has_table_privilege($1, $2)", &SESSION_GRANTS)
+            .await?;
+        grants.extend(
+            self.missing_privileges(
+                "select has_sequence_privilege($1, $2)",
+                &SESSION_SEQUENCE_GRANTS,
+            )
+            .await?,
+        );
         Ok(Missing { role, grants })
+    }
+
+    async fn missing_privileges(
+        &self,
+        check_sql: &str,
+        required: &[(&'static str, &[&'static str])],
+    ) -> Result<Vec<(&'static str, &'static str)>, StoreError> {
+        let mut missing = Vec::new();
+        for &(object, privileges) in required {
+            for &privilege in privileges {
+                let granted: bool = sqlx::query_scalar(check_sql)
+                    .bind(object)
+                    .bind(privilege)
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(db)?;
+                if !granted {
+                    missing.push((object, privilege));
+                }
+            }
+        }
+        Ok(missing)
     }
 
     pub async fn check(&self) -> Result<i64, StoreError> {
