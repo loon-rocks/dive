@@ -409,11 +409,12 @@ fn missing_grants_read_as_what_the_role_cannot_do() {
             ("sessions", "DELETE"),
             ("runs", "UPDATE"),
             ("entries", "SELECT"),
+            ("spans_ord_seq", "USAGE"),
         ],
     };
     assert_eq!(
         lacking(&missing),
-        "dive_desktop can't delete from sessions, update runs or read entries"
+        "dive_desktop can't delete from sessions, update runs, read entries or use spans_ord_seq"
     );
 }
 

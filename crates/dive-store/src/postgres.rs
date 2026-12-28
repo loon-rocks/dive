@@ -33,6 +33,8 @@ pub const SESSION_GRANTS: [(&str, &[&str]); 5] = [
     ("tool_shapes", &["SELECT", "INSERT", "UPDATE"]),
 ];
 
+pub const SESSION_SEQUENCE_GRANTS: [(&str, &[&str]); 1] = [("spans_ord_seq", &["USAGE"])];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Missing {
     pub role: String,
@@ -153,6 +155,19 @@ impl PgStore {
                     .map_err(db)?;
                 if !granted {
                     grants.push((table, *privilege));
+                }
+            }
+        }
+        for (sequence, privileges) in SESSION_SEQUENCE_GRANTS {
+            for privilege in privileges {
+                let granted: bool = sqlx::query_scalar("select has_sequence_privilege($1, $2)")
+                    .bind(sequence)
+                    .bind(*privilege)
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(db)?;
+                if !granted {
+                    grants.push((sequence, *privilege));
                 }
             }
         }

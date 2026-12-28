@@ -464,11 +464,12 @@ fn lacking(missing: &dive_store::Missing) -> String {
     let actions: Vec<String> = missing
         .grants
         .iter()
-        .map(|(table, privilege)| match *privilege {
-            "SELECT" => format!("read {table}"),
-            "INSERT" => format!("insert into {table}"),
-            "DELETE" => format!("delete from {table}"),
-            other => format!("{} {table}", other.to_lowercase()),
+        .map(|(object, privilege)| match *privilege {
+            "SELECT" => format!("read {object}"),
+            "INSERT" => format!("insert into {object}"),
+            "DELETE" => format!("delete from {object}"),
+            "USAGE" => format!("use {object}"),
+            other => format!("{} {object}", other.to_lowercase()),
         })
         .collect();
     format!("{} can't {}", missing.role, join_or(&actions))

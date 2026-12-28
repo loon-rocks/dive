@@ -312,8 +312,10 @@ async fn missing_grants_names_each_privilege_the_role_lacks() {
         format!("grant {role} to current_user"),
         format!("grant usage on schema {schema} to {role}"),
         format!("grant all on all tables in schema {schema} to {role}"),
+        format!("grant all on all sequences in schema {schema} to {role}"),
         format!("revoke insert on {schema}.entries from {role}"),
         format!("revoke delete on {schema}.sessions from {role}"),
+        format!("revoke usage on sequence {schema}.spans_ord_seq from {role}"),
     ] {
         sqlx::query(&statement).execute(&admin).await.unwrap();
     }
@@ -332,7 +334,11 @@ async fn missing_grants_names_each_privilege_the_role_lacks() {
     assert_eq!(missing.role, role);
     assert_eq!(
         missing.grants,
-        vec![("sessions", "DELETE"), ("entries", "INSERT")]
+        vec![
+            ("sessions", "DELETE"),
+            ("entries", "INSERT"),
+            ("spans_ord_seq", "USAGE"),
+        ]
     );
 }
 
@@ -367,8 +373,37 @@ async fn a_role_with_the_documented_grants_runs_a_session_and_its_delete_takes_t
     })
     .unwrap();
     let outcome = async {
-        assert!(restricted.missing_grants().await?.grants.is_empty());
+        assert_eq!(
+            restricted.missing_grants().await?.grants,
+            vec![("spans_ord_seq", "USAGE")]
+        );
         let id = session(&restricted).await;
+        let span: dive_core::store::Span = serde_json::from_value(json!({
+            "trace_id": "t",
+            "span_id": "s1",
+            "kind": "turn",
+            "name": "chat",
+            "start_time_unix_nano": 1
+        }))
+        .unwrap();
+        let err = restricted
+            .append_spans(&id, std::slice::from_ref(&span))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("spans_ord_seq"), "{err}");
+
+        for (sequence, privileges) in dive_store::SESSION_SEQUENCE_GRANTS {
+            sqlx::query(&format!(
+                "grant {} on sequence {schema}.{sequence} to {role}",
+                privileges.join(", ")
+            ))
+            .execute(&admin)
+            .await
+            .unwrap();
+        }
+        assert!(restricted.missing_grants().await?.grants.is_empty());
+
         let mut lease = restricted
             .start_run(start("r1", &id, "laptop", SessionKind::Chat))
             .await
@@ -380,6 +415,10 @@ async fn a_role_with_the_documented_grants_runs_a_session_and_its_delete_takes_t
         .into_entry(lease.next_seq, &lease.run, 0);
         lease.next_seq += 1;
         restricted.append(&lease, &[entry]).await.unwrap();
+        restricted
+            .append_spans(&id, std::slice::from_ref(&span))
+            .await?;
+        assert_eq!(restricted.load_spans(&id).await?.len(), 1);
         restricted.renew(&lease).await.unwrap();
         restricted
             .end_run(&lease, dive_core::store::RunEnded::completed(None))
