@@ -1158,6 +1158,18 @@ impl Pipeline {
         rendered: Value,
         scope: &Map<String, Value>,
     ) -> Result<Value, DispatchError> {
+        self.dispatch_with_call_path(path, tool_name, rendered, scope, None)
+            .await
+    }
+
+    pub(super) async fn dispatch_with_call_path(
+        &self,
+        path: &StepPath,
+        tool_name: &str,
+        rendered: Value,
+        scope: &Map<String, Value>,
+        call_path: Option<String>,
+    ) -> Result<Value, DispatchError> {
         let path_text = path.to_string();
         // The input is moved into the invocation; keep a copy for the
         // error-consult context (gated runs only).
@@ -1215,7 +1227,7 @@ impl Pipeline {
                     is_error: call.is_error,
                 }
             } else if let Some(name) = self.packs.agent_target(tool_name) {
-                self.call_agent(path, name, rendered).await?
+                self.call_agent(path, name, rendered, call_path).await?
             } else if is_native_tool(tool_name) {
                 CallSite::role("planner")
                     .at(&path_text)
@@ -1244,11 +1256,13 @@ impl Pipeline {
                 // The `plan__`/`plan_and_execute` branches above are deliberately
                 // left unscoped: a nested plan sets its own scopes at its own
                 // inference sites, which is what keeps its steps distinct.
+                let call_path = call_path
+                    .unwrap_or_else(|| crate::run::step_path(&self.call_stack, &path_text));
                 CallSite::role(tool_name)
                     .at(&path_text)
                     .in_plans(&self.call_stack)
                     .scope(crate::run::in_call(
-                        crate::run::step_path(&self.call_stack, &path_text),
+                        call_path,
                         self.registry.invoke(tool_name, rendered),
                     ))
                     .await

@@ -235,6 +235,7 @@ impl Conversation {
         let mut tool_calls_made = 0;
         let mut tools_used: Vec<String> = Vec::new();
         let mut handoffs = 0;
+        let outer_call_path = crate::run::call_path();
         loop {
             let doc = &self.agent(&active)?;
             let may_hand_off = handoffs < MAX_HANDOFFS_PER_TURN;
@@ -265,7 +266,13 @@ impl Conversation {
                     message: "there is nothing to start the turn from: no message, no history and no context".to_string(),
                 });
             }
-            let result = agent.run_turn(&mut messages).await;
+            let segment_prefix = match (&outer_call_path, handoffs) {
+                (Some(outer), 0) => format!("{outer}/agent:{active}"),
+                (Some(outer), n) => format!("{outer}/handoff:{n}/agent:{active}"),
+                (None, 0) => format!("agent:{active}"),
+                (None, n) => format!("handoff:{n}/agent:{active}"),
+            };
+            let result = crate::run::in_call(segment_prefix, agent.run_turn(&mut messages)).await;
             let outcome = result.map_err(|source| ConversationError::Turn {
                 agent: active.clone(),
                 source,
@@ -473,9 +480,14 @@ impl Conversation {
         };
         self.events.subagent_started(run_id, name, caller, &input);
         let started = std::time::Instant::now();
+        let path_prefix = match crate::run::call_path() {
+            Some(parent) => format!("{parent}/agent:{name}"),
+            None => format!("agent:{caller}/agent:{name}"),
+        };
         let runner = RegistryTools {
             registry: &tools,
             events: &sink,
+            path_prefix,
         };
         let run = run_task_agent(&spec, &self.pipeline.router, &site, &sink, &runner).await;
         let (finished, failed) = match &run {
@@ -664,40 +676,40 @@ pub fn view<'a>(agent: &str, entries: impl Iterator<Item = &'a NewEntry>) -> Vec
 struct RegistryTools<'a> {
     registry: &'a dyn ToolRegistry,
     events: &'a dyn EventSink,
+    path_prefix: String,
 }
 
 #[async_trait]
 impl TaskTools for RegistryTools<'_> {
-    async fn execute(
-        &self,
-        calls: &[ToolCall],
-        _round: u32,
-    ) -> Result<Vec<ChatMessage>, TaskError> {
-        let runs = calls.iter().map(|call| async {
-            let open = crate::trace::Open::tool(&call.name)
-                .attr("gen_ai.tool.call.id", call.id.clone())
-                .input(&call.arguments);
-            let (outcome, traced) =
-                crate::trace::span(crate::trace::FrameKind::Tool, open, async {
-                    self.events.tool_started(&call.name, &call.arguments);
-                    let started = std::time::Instant::now();
-                    let outcome = self.registry.invoke(&call.name, call.arguments.clone());
-                    let outcome = crate::run::in_call(format!("call:{}", call.id), outcome)
-                        .await
-                        .unwrap_or_else(|e| ToolOutcome {
-                            result: e.result(),
-                            is_error: true,
-                        });
-                    self.events
-                        .tool_finished(&call.name, started.elapsed(), outcome.is_error);
-                    outcome
-                })
-                .await;
-            traced.close(outcome.is_error, Some(&outcome.result));
-            ChatMessage::ToolResult {
-                tool_call_id: call.id.clone(),
-                content: outcome.result,
-                is_error: outcome.is_error,
+    async fn execute(&self, calls: &[ToolCall], round: u32) -> Result<Vec<ChatMessage>, TaskError> {
+        let runs = calls.iter().enumerate().map(|(index, call)| {
+            let call_path = crate::run::agent_call_path(&self.path_prefix, round, index);
+            async move {
+                let open = crate::trace::Open::tool(&call.name)
+                    .attr("gen_ai.tool.call.id", call.id.clone())
+                    .input(&call.arguments);
+                let (outcome, traced) =
+                    crate::trace::span(crate::trace::FrameKind::Tool, open, async {
+                        self.events.tool_started(&call.name, &call.arguments);
+                        let started = std::time::Instant::now();
+                        let outcome = self.registry.invoke(&call.name, call.arguments.clone());
+                        let outcome = crate::run::in_call(call_path, outcome)
+                            .await
+                            .unwrap_or_else(|e| ToolOutcome {
+                                result: e.result(),
+                                is_error: true,
+                            });
+                        self.events
+                            .tool_finished(&call.name, started.elapsed(), outcome.is_error);
+                        outcome
+                    })
+                    .await;
+                traced.close(outcome.is_error, Some(&outcome.result));
+                ChatMessage::ToolResult {
+                    tool_call_id: call.id.clone(),
+                    content: outcome.result,
+                    is_error: outcome.is_error,
+                }
             }
         });
         Ok(futures::future::join_all(runs).await)
@@ -2191,5 +2203,139 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("no agent named 'nobody'"), "{message}");
         assert!(message.contains("helper"), "{message}");
+    }
+
+    struct RecordingEcho(Mutex<Vec<(Value, Option<String>)>>);
+
+    #[async_trait]
+    impl ToolRegistry for RecordingEcho {
+        async fn tools(&self) -> Result<Vec<ToolDef>, ToolError> {
+            Echo.tools().await
+        }
+        async fn invoke(&self, name: &str, input: Value) -> Result<ToolOutcome, ToolError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((input.clone(), crate::run::call_path()));
+            Echo.invoke(name, input).await
+        }
+    }
+
+    fn calls_response(calls: Vec<(&str, &str, Value)>) -> ChatResponse {
+        ChatResponse {
+            content: None,
+            tool_calls: calls
+                .into_iter()
+                .map(|(id, name, arguments)| ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments,
+                })
+                .collect(),
+            thinking: Vec::new(),
+            structured: None,
+            stop_reason: StopReason::ToolUse,
+            usage: Usage::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn conversation_and_subagent_calls_produce_distinct_deterministic_paths_with_empty_ids() {
+        let recorder = Arc::new(RecordingEcho(Mutex::new(Vec::new())));
+        let (mut conversation, _) = conversation(vec![
+            // front round 1: direct tool call (index 0) and subagent call (index 1), both empty id.
+            calls_response(vec![
+                ("", "t__echo", json!({"n": 0})),
+                ("", "agent__helper", json!({"prompt": "work"})),
+            ]),
+            // helper round 1: two tool calls with empty ids.
+            calls_response(vec![
+                ("", "t__echo", json!({"n": 1})),
+                ("", "t__echo", json!({"n": 2})),
+            ]),
+            // helper round 2: another tool call with empty id.
+            calls_response(vec![("", "t__echo", json!({"n": 3}))]),
+            // helper final answer.
+            text("helped"),
+            // front final answer.
+            text("done"),
+        ]);
+        conversation.catalog = recorder.clone();
+
+        let turn = conversation.run_turn(&[], "front", "go").await.unwrap();
+        assert_eq!(turn.text, "done");
+
+        let paths: BTreeMap<i64, String> = recorder
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(input, path)| {
+                (
+                    input["n"].as_i64().unwrap(),
+                    path.clone().expect("call path in scope"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            BTreeMap::from([
+                (0, "agent:front/round:1/call:0".to_string()),
+                (
+                    1,
+                    "agent:front/round:1/call:1/agent:helper/round:1/call:0".to_string()
+                ),
+                (
+                    2,
+                    "agent:front/round:1/call:1/agent:helper/round:1/call:1".to_string()
+                ),
+                (
+                    3,
+                    "agent:front/round:1/call:1/agent:helper/round:2/call:0".to_string()
+                ),
+            ])
+        );
+
+        let keys: std::collections::BTreeSet<String> = paths
+            .values()
+            .map(|path| crate::http_tool::idempotency_key("run-1", path))
+            .collect();
+        assert_eq!(keys.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn handoff_cycle_keeps_agent_tool_call_paths_distinct() {
+        let recorder = Arc::new(RecordingEcho(Mutex::new(Vec::new())));
+        let (mut conversation, _) = conversation(vec![
+            calls_response(vec![("", "t__echo", json!({"n": 1}))]),
+            call("h1", "transfer_to_back", json!({"message": "over to you"})),
+            call("h2", TRANSFER_BACK, json!({"message": "back to you"})),
+            calls_response(vec![("", "t__echo", json!({"n": 2}))]),
+            text("finished"),
+        ]);
+        conversation.catalog = recorder.clone();
+
+        let turn = conversation.run_turn(&[], "front", "go").await.unwrap();
+        assert_eq!(turn.text, "finished");
+
+        let paths: BTreeMap<i64, String> = recorder
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(input, path)| {
+                (
+                    input["n"].as_i64().unwrap(),
+                    path.clone().expect("call path in scope"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            BTreeMap::from([
+                (1, "agent:front/round:1/call:0".to_string()),
+                (2, "handoff:2/agent:front/round:1/call:0".to_string()),
+            ])
+        );
     }
 }

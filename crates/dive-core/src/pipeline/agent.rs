@@ -455,6 +455,7 @@ impl Pipeline {
         let step_tools = StepTools {
             pipeline: &scoped,
             path,
+            call_path_base: crate::run::step_path(&self.call_stack, &path.to_string()),
             scope,
             brief_search: !listed,
         };
@@ -490,15 +491,31 @@ impl Pipeline {
         &self,
         calls: &[ToolCall],
         path: &StepPath,
+        call_path_base: &str,
         round: u32,
         scope: &Map<String, Value>,
         brief_search: bool,
     ) -> Result<Vec<ChatMessage>, TaskError> {
-        let futures = calls.iter().map(|call| {
+        let indexed: Vec<(usize, &ToolCall)> = calls.iter().enumerate().collect();
+        self.execute_agent_tools_indexed(&indexed, path, call_path_base, round, scope, brief_search)
+            .await
+    }
+
+    pub(super) async fn execute_agent_tools_indexed(
+        &self,
+        calls: &[(usize, &ToolCall)],
+        path: &StepPath,
+        call_path_base: &str,
+        round: u32,
+        scope: &Map<String, Value>,
+        brief_search: bool,
+    ) -> Result<Vec<ChatMessage>, TaskError> {
+        let futures = calls.iter().map(|&(index, call)| {
             // Nested, not rebuilt from the step id: an agent inside a map
             // body must keep its item segment (E1/do.2/agent.3/tool), or
             // concurrent items report indistinguishable paths.
             let call_path = path.nested(&format!("agent.{round}"), Some(call.name.as_str()));
+            let idempotency_path = crate::run::agent_call_path(call_path_base, round, index);
             async move {
                 // Advertising `plan_and_execute` is suppressed, but
                 // `dispatch` routes the bare name, so a model that emits it
@@ -519,7 +536,13 @@ impl Pipeline {
                     call.arguments.clone()
                 };
                 let outcome = self
-                    .dispatch(&call_path, &call.name, arguments, scope)
+                    .dispatch_with_call_path(
+                        &call_path,
+                        &call.name,
+                        arguments,
+                        scope,
+                        Some(idempotency_path),
+                    )
                     .await;
                 (call, outcome)
             }
@@ -561,6 +584,7 @@ impl Pipeline {
 struct StepTools<'a> {
     pipeline: &'a Pipeline,
     path: &'a StepPath,
+    call_path_base: String,
     scope: &'a Map<String, Value>,
     brief_search: bool,
 }
@@ -569,7 +593,14 @@ struct StepTools<'a> {
 impl TaskTools for StepTools<'_> {
     async fn execute(&self, calls: &[ToolCall], round: u32) -> Result<Vec<ChatMessage>, TaskError> {
         self.pipeline
-            .execute_agent_tools(calls, self.path, round, self.scope, self.brief_search)
+            .execute_agent_tools(
+                calls,
+                self.path,
+                &self.call_path_base,
+                round,
+                self.scope,
+                self.brief_search,
+            )
             .await
     }
 }

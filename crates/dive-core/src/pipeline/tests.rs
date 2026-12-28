@@ -7015,3 +7015,182 @@ async fn a_plan_step_tool_call_runs_under_its_step_path() {
         .unwrap();
     assert_eq!(path.lock().unwrap().as_deref(), Some("plan:triage/step:E3"));
 }
+
+type RecordedPaths = Arc<std::sync::Mutex<Vec<(Value, Option<String>)>>>;
+
+struct PathLog(RecordedPaths);
+
+#[async_trait]
+impl ToolRegistry for PathLog {
+    async fn tools(&self) -> Result<Vec<ToolDef>, ToolError> {
+        Ok(vec![ToolDef {
+            name: "app__lookup".into(),
+            description: "d".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+            output_example: None,
+            read_only: Some(true),
+            file_input: crate::tools::FileInput::Passed,
+        }])
+    }
+    async fn invoke(&self, _name: &str, input: Value) -> Result<ToolOutcome, ToolError> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((input, crate::run::call_path()));
+        Ok(ToolOutcome {
+            result: json!({"ok": true}),
+            is_error: false,
+        })
+    }
+}
+
+fn multi_call_response(calls: Vec<(&str, &str, Value)>) -> ChatResponse {
+    ChatResponse {
+        content: None,
+        tool_calls: calls
+            .into_iter()
+            .map(|(id, name, arguments)| dive_llm::types::ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments,
+            })
+            .collect(),
+        thinking: Vec::new(),
+        structured: None,
+        stop_reason: StopReason::ToolUse,
+        usage: Usage::default(),
+    }
+}
+
+#[tokio::test]
+async fn two_agent_steps_in_one_run_produce_distinct_deterministic_call_paths() {
+    let run_once = |ids: [&str; 4]| {
+        let log: RecordedPaths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (mut pipeline, _) = pipeline(
+            vec![
+                // E1 round 1: two calls to the same tool in one round.
+                multi_call_response(vec![
+                    (ids[0], "app__lookup", json!({"n": 1})),
+                    (ids[1], "app__lookup", json!({"n": 2})),
+                ]),
+                // E1 round 2: one call.
+                multi_call_response(vec![(ids[2], "app__lookup", json!({"n": 3}))]),
+                text(r#"{"found": 3}"#),
+                // E2 round 1: one call.
+                multi_call_response(vec![(ids[3], "app__lookup", json!({"n": 4}))]),
+                text(r#"{"found": 1}"#),
+            ],
+            Arc::new(PathLog(log.clone())),
+            1,
+        );
+        pipeline.call_stack = vec!["triage".to_string()];
+        let plan: Plan = serde_json::from_value(json!([
+            agent_step(
+                "E1",
+                json!({"prompt": "first", "tools": ["app__lookup"], "outputSchema": OUT_SCHEMA()})
+            ),
+            agent_step(
+                "E2",
+                json!({"prompt": "second", "tools": ["app__lookup"], "outputSchema": OUT_SCHEMA()})
+            ),
+        ]))
+        .unwrap();
+        async move {
+            pipeline
+                .run_explicit("q", plan, Finish::Silent, None)
+                .await
+                .unwrap();
+            let paths: std::collections::BTreeMap<i64, String> = log
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(input, path)| {
+                    (
+                        input["n"].as_i64().unwrap(),
+                        path.clone().expect("call path in scope"),
+                    )
+                })
+                .collect();
+            paths
+        }
+    };
+
+    // Empty provider IDs (OpenAI-compat missing id -> "") never collide.
+    let empty_id_paths = run_once(["", "", "", ""]).await;
+    // Rerun with fresh provider IDs yields identical paths and keys.
+    let rerun_paths = run_once(["call-a", "call-b", "call-c", "call-d"]).await;
+
+    let expected = std::collections::BTreeMap::from([
+        (1, "plan:triage/step:E1/round:1/call:0".to_string()),
+        (2, "plan:triage/step:E1/round:1/call:1".to_string()),
+        (3, "plan:triage/step:E1/round:2/call:0".to_string()),
+        (4, "plan:triage/step:E2/round:1/call:0".to_string()),
+    ]);
+    assert_eq!(empty_id_paths, expected);
+    assert_eq!(rerun_paths, expected);
+
+    let keys: std::collections::BTreeSet<String> = empty_id_paths
+        .values()
+        .map(|path| crate::http_tool::idempotency_key("run-1", path))
+        .collect();
+    assert_eq!(keys.len(), 4);
+}
+
+#[tokio::test]
+async fn two_named_agent_steps_in_one_run_produce_distinct_call_paths() {
+    let log: RecordedPaths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (mut pipeline, _) = pipeline(
+        vec![
+            multi_call_response(vec![
+                ("", "app__lookup", json!({"n": 1})),
+                ("", "app__lookup", json!({"n": 2})),
+            ]),
+            text("first done"),
+            multi_call_response(vec![("", "app__lookup", json!({"n": 3}))]),
+            text("second done"),
+        ],
+        Arc::new(PathLog(log.clone())),
+        1,
+    );
+    let helper = crate::agent::doc::builtin_agents(&[
+        "name: helper\ndescription: helps\nmodel: chat\ntools: [app__lookup]\nsystem_prompt: You help.\n",
+    ]);
+    pipeline.agents = Arc::new(crate::agent::doc::AgentSet::layered(helper, Vec::new()));
+    pipeline.call_stack = vec!["triage".to_string()];
+
+    let plan: Plan = serde_json::from_value(json!([
+        {"id": "E1", "toolName": "agent__helper", "input": {"prompt": "one"}},
+        {"id": "E2", "toolName": "agent__helper", "input": {"prompt": "two"}},
+    ]))
+    .unwrap();
+    pipeline
+        .run_explicit("q", plan, Finish::Silent, None)
+        .await
+        .unwrap();
+
+    let paths: std::collections::BTreeMap<i64, String> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(input, path)| {
+            (
+                input["n"].as_i64().unwrap(),
+                path.clone().expect("call path in scope"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        paths,
+        std::collections::BTreeMap::from([
+            (1, "plan:triage/step:E1/round:1/call:0".to_string()),
+            (2, "plan:triage/step:E1/round:1/call:1".to_string()),
+            (3, "plan:triage/step:E2/round:1/call:0".to_string()),
+        ])
+    );
+    let keys: std::collections::BTreeSet<String> = paths
+        .values()
+        .map(|path| crate::http_tool::idempotency_key("run-1", path))
+        .collect();
+    assert_eq!(keys.len(), 3);
+}
