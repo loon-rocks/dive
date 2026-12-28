@@ -499,11 +499,17 @@ pub async fn resume_plan(
     runtime: &Arc<Runtime>,
     store: &Arc<dyn Store>,
     claimed: Claimed,
+    claimed_at: tokio::time::Instant,
     control: RunControl,
     events: Arc<dyn EventSink>,
 ) -> Result<StartedRun, ResumeFailure> {
     let Claimed { lease, run: meta } = claimed;
-    let writer = RunWriter::resume(Arc::clone(store), lease, Some(control.cancel.clone()));
+    let writer = RunWriter::resume(
+        Arc::clone(store),
+        lease,
+        claimed_at,
+        Some(control.cancel.clone()),
+    );
     match prepare(runtime, store, &meta, writer, control, events).await {
         Ok(execution) => Ok(StartedRun {
             run_id: meta.id,
