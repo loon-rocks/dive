@@ -9,6 +9,7 @@ use serde_json::Value;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row, Transaction};
+use std::borrow::Cow;
 use std::str::FromStr;
 use tokio::sync::OnceCell;
 
@@ -78,6 +79,51 @@ fn db(error: sqlx::Error) -> StoreError {
 
 fn json(error: serde_json::Error) -> StoreError {
     StoreError(format!("postgres row: {error}"))
+}
+
+const NUL_REPLACEMENT: &str = "\u{FFFD}";
+
+fn sanitize_text(text: &str) -> Cow<'_, str> {
+    if text.contains('\0') {
+        Cow::Owned(text.replace('\0', NUL_REPLACEMENT))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn sanitize_json(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            if text.contains('\0') {
+                *text = text.replace('\0', NUL_REPLACEMENT);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                sanitize_json(item);
+            }
+        }
+        Value::Object(map) => {
+            if map.keys().any(|key| key.contains('\0')) {
+                let entries = std::mem::take(map);
+                for (key, mut value) in entries {
+                    sanitize_json(&mut value);
+                    map.insert(sanitize_text(&key).into_owned(), value);
+                }
+            } else {
+                for value in map.values_mut() {
+                    sanitize_json(value);
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn jsonb<T: serde::Serialize>(value: &T) -> Result<Value, StoreError> {
+    let mut value = serde_json::to_value(value).map_err(json)?;
+    sanitize_json(&mut value);
+    Ok(value)
 }
 
 fn no_session(id: &str) -> StoreError {
@@ -242,21 +288,28 @@ fn kind_text(meta: &SessionMeta) -> Result<String, StoreError> {
 }
 
 async fn insert_session(tx: &mut Tx, meta: &SessionMeta) -> Result<(), StoreError> {
+    let tenant = sanitize_text(&meta.tenant);
+    let owner = sanitize_text(&meta.owner);
+    let deployment = sanitize_text(&meta.deployment);
+    let environment = sanitize_text(&meta.environment);
+    let project = meta.project.as_deref().map(sanitize_text);
+    let active_run = meta.active_run.as_deref().map(sanitize_text);
+    let lease_holder = meta.lease_holder.as_deref().map(sanitize_text);
     sqlx::query(
         "insert into sessions (id, tenant, owner, kind, deployment, environment, project, active_run, lease_holder, lease_expires_at, updated_at, meta) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(&meta.id)
-    .bind(&meta.tenant)
-    .bind(&meta.owner)
+    .bind(tenant.as_ref())
+    .bind(owner.as_ref())
     .bind(kind_text(meta)?)
-    .bind(&meta.deployment)
-    .bind(&meta.environment)
-    .bind(&meta.project)
-    .bind(&meta.active_run)
-    .bind(&meta.lease_holder)
+    .bind(deployment.as_ref())
+    .bind(environment.as_ref())
+    .bind(project.as_deref())
+    .bind(active_run.as_deref())
+    .bind(lease_holder.as_deref())
     .bind(meta.lease_expires_at)
     .bind(meta.updated_at)
-    .bind(serde_json::to_value(meta).map_err(json)?)
+    .bind(jsonb(meta)?)
     .execute(&mut **tx)
     .await
     .map_err(db)?;
@@ -264,15 +317,17 @@ async fn insert_session(tx: &mut Tx, meta: &SessionMeta) -> Result<(), StoreErro
 }
 
 async fn write_session(tx: &mut Tx, meta: &SessionMeta) -> Result<(), StoreError> {
+    let active_run = meta.active_run.as_deref().map(sanitize_text);
+    let lease_holder = meta.lease_holder.as_deref().map(sanitize_text);
     sqlx::query(
         "update sessions set active_run = $2, lease_holder = $3, lease_expires_at = $4, updated_at = $5, meta = $6 where id = $1",
     )
     .bind(&meta.id)
-    .bind(&meta.active_run)
-    .bind(&meta.lease_holder)
+    .bind(active_run.as_deref())
+    .bind(lease_holder.as_deref())
     .bind(meta.lease_expires_at)
     .bind(meta.updated_at)
-    .bind(serde_json::to_value(meta).map_err(json)?)
+    .bind(jsonb(meta)?)
     .execute(&mut **tx)
     .await
     .map_err(db)?;
@@ -282,7 +337,7 @@ async fn write_session(tx: &mut Tx, meta: &SessionMeta) -> Result<(), StoreError
 async fn write_run(tx: &mut Tx, run: &RunMeta) -> Result<(), StoreError> {
     sqlx::query("update runs set meta = $2 where id = $1")
         .bind(&run.id)
-        .bind(serde_json::to_value(run).map_err(json)?)
+        .bind(jsonb(run)?)
         .execute(&mut **tx)
         .await
         .map_err(db)?;
@@ -300,7 +355,7 @@ async fn insert_entries(tx: &mut Tx, session: &str, entries: &[Entry]) -> Result
                 entry.seq as i64,
                 entry.run_id.clone(),
                 messages_in(std::iter::once(entry)) == 1,
-                serde_json::to_value(entry).map_err(json)?,
+                jsonb(entry)?,
             ))
         })
         .collect::<Result<Vec<_>, StoreError>>()?;
@@ -518,7 +573,7 @@ impl Store for PgStore {
         )
         .bind(&started.run.id)
         .bind(&started.run.session)
-        .bind(serde_json::to_value(&started.run).map_err(json)?)
+        .bind(jsonb(&started.run)?)
         .execute(&mut *tx)
         .await
         .map_err(db)?;
@@ -751,10 +806,7 @@ impl Store for PgStore {
             .await?
             .ok_or_else(|| no_session(session))?;
         if !spans.is_empty() {
-            let rows = spans
-                .iter()
-                .map(|span| serde_json::to_value(span).map_err(json))
-                .collect::<Result<Vec<_>, _>>()?;
+            let rows = spans.iter().map(jsonb).collect::<Result<Vec<_>, _>>()?;
             let mut insert = QueryBuilder::<Postgres>::new("insert into spans (session_id, span) ");
             insert.push_values(rows, |mut row, span| {
                 row.push_bind(session).push_bind(span);
@@ -784,12 +836,13 @@ impl Store for PgStore {
         example: &Value,
     ) -> Result<(), StoreError> {
         self.ready().await?;
+        let tool = sanitize_text(tool);
         sqlx::query(
             "insert into tool_shapes (tool, schema, example, seen_count) values ($1, $2, $3, 1) on conflict (tool) do update set schema = excluded.schema, example = excluded.example, seen_count = tool_shapes.seen_count + 1",
         )
-        .bind(tool)
-        .bind(schema)
-        .bind(example)
+        .bind(tool.as_ref())
+        .bind(jsonb(schema)?)
+        .bind(jsonb(example)?)
         .execute(&self.pool)
         .await
         .map_err(db)?;
@@ -812,5 +865,49 @@ impl Store for PgStore {
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{jsonb, sanitize_text};
+    use serde_json::json;
+
+    #[test]
+    fn sanitize_text_replaces_nul_with_replacement_char() {
+        assert_eq!(sanitize_text("plain").as_ref(), "plain");
+        assert_eq!(
+            sanitize_text("a\0b\0\0c").as_ref(),
+            "a\u{FFFD}b\u{FFFD}\u{FFFD}c"
+        );
+        assert_eq!(sanitize_text("\\u0000").as_ref(), "\\u0000");
+    }
+
+    #[test]
+    fn jsonb_replaces_nul_in_nested_strings_arrays_and_object_keys() {
+        let input = json!({
+            "plain": "ok",
+            "literal_escape": "\\u0000",
+            "num": 42,
+            "flag": true,
+            "empty": null,
+            "bad\0key": {
+                "nested": ["a\0b", {"inner\0": "x\0\0y"}]
+            }
+        });
+        let sanitized = jsonb(&input).unwrap();
+        assert_eq!(
+            sanitized,
+            json!({
+                "plain": "ok",
+                "literal_escape": "\\u0000",
+                "num": 42,
+                "flag": true,
+                "empty": null,
+                "bad\u{FFFD}key": {
+                    "nested": ["a\u{FFFD}b", {"inner\u{FFFD}": "x\u{FFFD}\u{FFFD}y"}]
+                }
+            })
+        );
     }
 }

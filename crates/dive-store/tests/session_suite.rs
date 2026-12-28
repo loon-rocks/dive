@@ -77,4 +77,5 @@ on_every_backend!(
     spans_and_attachments_live_on_the_session,
     tool_shapes_upsert_and_count,
     entries_keep_every_kind_their_stamps_and_their_envelope,
+    a_nul_character_in_stored_values_does_not_fail_writes,
 );
