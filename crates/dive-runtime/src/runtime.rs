@@ -268,6 +268,12 @@ impl Runtime {
         self.catalog.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_catalog(mut self, catalog: Arc<dyn dive_core::catalog::Catalog>) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
     pub fn tenant(&self) -> Option<&Arc<crate::tenant::TenantCatalog>> {
         self.tenant.as_ref()
     }
