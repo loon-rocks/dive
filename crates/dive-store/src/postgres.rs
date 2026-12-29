@@ -37,6 +37,8 @@ pub const SESSION_GRANTS: [(&str, &[&str]); 5] = [
     ("tool_shapes", &["SELECT", "INSERT", "UPDATE"]),
 ];
 
+pub const SESSION_SEQUENCE_GRANTS: [(&str, &[&str]); 1] = [("spans_ord_seq", &["USAGE"])];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Missing {
     pub role: String,
@@ -146,21 +148,39 @@ impl PgStore {
             .fetch_one(&self.pool)
             .await
             .map_err(db)?;
-        let mut grants = Vec::new();
-        for (table, privileges) in SESSION_GRANTS {
-            for privilege in privileges {
-                let granted: bool = sqlx::query_scalar("select has_table_privilege($1, $2)")
-                    .bind(table)
-                    .bind(*privilege)
+        let mut grants = self
+            .missing_privileges("select has_table_privilege($1, $2)", &SESSION_GRANTS)
+            .await?;
+        grants.extend(
+            self.missing_privileges(
+                "select has_sequence_privilege($1, $2)",
+                &SESSION_SEQUENCE_GRANTS,
+            )
+            .await?,
+        );
+        Ok(Missing { role, grants })
+    }
+
+    async fn missing_privileges(
+        &self,
+        check_sql: &str,
+        required: &[(&'static str, &[&'static str])],
+    ) -> Result<Vec<(&'static str, &'static str)>, StoreError> {
+        let mut missing = Vec::new();
+        for &(object, privileges) in required {
+            for &privilege in privileges {
+                let granted: bool = sqlx::query_scalar(check_sql)
+                    .bind(object)
+                    .bind(privilege)
                     .fetch_one(&self.pool)
                     .await
                     .map_err(db)?;
                 if !granted {
-                    grants.push((table, *privilege));
+                    missing.push((object, privilege));
                 }
             }
         }
-        Ok(Missing { role, grants })
+        Ok(missing)
     }
 
     pub async fn check(&self) -> Result<i64, StoreError> {

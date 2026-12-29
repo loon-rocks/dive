@@ -19,6 +19,7 @@ pub use file::{marker_format, FileStore, STORE_FORMAT, STORE_FORMAT_OLDEST};
 pub use memory::MemoryStore;
 pub use postgres::{
     Missing, PgSettings, PgStore, POSTGRES_SCHEMA, POSTGRES_SCHEMA_FLOOR, SESSION_GRANTS,
+    SESSION_SEQUENCE_GRANTS,
 };
 pub use postgres_catalog::PgCatalog;
 pub use recording::RecordingRegistry;
