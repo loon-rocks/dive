@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, QueryBuilder, Row, Transaction};
 use std::ops::{Deref, DerefMut};
 use std::str::FromStr;
@@ -332,12 +333,12 @@ async fn insert_session(tx: &mut Tx, meta: &SessionMeta) -> Result<(), StoreErro
     Ok(())
 }
 
-fn update_meta(table: &str, changes: Changes) -> QueryBuilder<'static, Postgres> {
+fn update_meta<'a>(table: &str, changes: &'a Changes) -> QueryBuilder<'a, Postgres> {
     let mut update = QueryBuilder::new(format!("update {table} set meta = (meta - "));
     update
-        .push_bind(changes.unset)
+        .push_bind(&changes.unset)
         .push("::text[]) || ")
-        .push_bind(Value::Object(changes.set));
+        .push_bind(Json(&changes.set));
     update
 }
 
@@ -346,33 +347,26 @@ async fn write_session(tx: &mut Tx, session: &Stored<SessionMeta>) -> Result<(),
     if changes.is_empty() {
         return Ok(());
     }
-    let [active_run, lease_holder, lease_expires_at, updated_at] = [
-        "active_run",
-        "lease_holder",
-        "lease_expires_at",
-        "updated_at",
-    ]
-    .map(|column| changes.touches(column));
-    let mut update = update_meta("sessions", changes);
-    if active_run {
+    let mut update = update_meta("sessions", &changes);
+    if changes.touches("active_run") {
         update
             .push(", active_run = ")
-            .push_bind(session.active_run.clone());
+            .push_bind(&session.active_run);
     }
-    if lease_holder {
+    if changes.touches("lease_holder") {
         update
             .push(", lease_holder = ")
-            .push_bind(session.lease_holder.clone());
+            .push_bind(&session.lease_holder);
     }
-    if lease_expires_at {
+    if changes.touches("lease_expires_at") {
         update
             .push(", lease_expires_at = ")
             .push_bind(session.lease_expires_at);
     }
-    if updated_at {
+    if changes.touches("updated_at") {
         update.push(", updated_at = ").push_bind(session.updated_at);
     }
-    update.push(" where id = ").push_bind(session.id.clone());
+    update.push(" where id = ").push_bind(&session.id);
     update.build().execute(&mut **tx).await.map_err(db)?;
     Ok(())
 }
@@ -382,8 +376,8 @@ async fn write_run(tx: &mut Tx, run: &Stored<RunMeta>) -> Result<(), StoreError>
     if changes.is_empty() {
         return Ok(());
     }
-    let mut update = update_meta("runs", changes);
-    update.push(" where id = ").push_bind(run.id.clone());
+    let mut update = update_meta("runs", &changes);
+    update.push(" where id = ").push_bind(&run.id);
     update.build().execute(&mut **tx).await.map_err(db)?;
     Ok(())
 }
