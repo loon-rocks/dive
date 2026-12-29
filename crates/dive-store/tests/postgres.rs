@@ -7,7 +7,7 @@ use dive_core::store::{
 };
 use dive_store::{PgSettings, PgStore, POSTGRES_SCHEMA};
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 fn ada() -> Identity {
     Identity {
@@ -351,4 +351,193 @@ async fn a_role_with_the_documented_grants_runs_a_session_and_its_delete_takes_t
         left,
         vec![("sessions", 0), ("runs", 0), ("entries", 0), ("spans", 0)]
     );
+}
+
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl Lines {
+    fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(self.clone())
+                .with_ansi(false)
+                .finish(),
+        )
+    }
+
+    fn take(&self) -> String {
+        String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).unwrap()
+    }
+}
+
+impl std::io::Write for Lines {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Lines {
+    type Writer = Lines;
+
+    fn make_writer(&'a self) -> Lines {
+        self.clone()
+    }
+}
+
+async fn admin(settings: &PgSettings) -> sqlx::PgPool {
+    sqlx::PgPool::connect_with(
+        settings
+            .url
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .unwrap()
+            .options([("search_path", settings.schema.as_deref().unwrap())]),
+    )
+    .await
+    .unwrap()
+}
+
+const UNREADABLE_SESSION: &str =
+    "update sessions set meta = jsonb_set(meta, '{kind}', '\"future\"') where id = $1";
+const UNREADABLE_RUN: &str =
+    "update runs set meta = jsonb_set(meta, '{kind}', '\"future\"') where session_id = $1";
+
+async fn corrupt(settings: &PgSettings, statement: &str, session: &str) {
+    let pool = admin(settings).await;
+    let done = sqlx::query(statement)
+        .bind(session)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    assert_eq!(done.rows_affected(), 1);
+}
+
+async fn metas(settings: &PgSettings, session: &str) -> (serde_json::Value, serde_json::Value) {
+    let pool = admin(settings).await;
+    let metas = sqlx::query_as(
+        "select s.meta, r.meta from sessions s join runs r on r.session_id = s.id where s.id = $1",
+    )
+    .bind(session)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    metas
+}
+
+async fn expired_runs(settings: &PgSettings, resumable: bool) -> Vec<String> {
+    let mut sessions = Vec::new();
+    for n in 0..4 {
+        let store = PgStore::open(settings)
+            .unwrap()
+            .with_clock(Arc::new(move || 1_000_000 + n));
+        let id = session(&store).await;
+        store
+            .start_run(StartRun {
+                resumable,
+                ..start(&format!("run-{n}"), &id, "gone", SessionKind::Plan)
+            })
+            .await
+            .unwrap();
+        sessions.push(id);
+    }
+    sessions
+}
+
+fn assert_skips_logged(logs: &str, sessions: &[String]) {
+    let session_line = format!(
+        "skipping a session row this Dive can't read session={}",
+        sessions[0]
+    );
+    let run_line = format!(
+        "skipping a run row this Dive can't read session={} run=run-1",
+        sessions[1]
+    );
+    assert!(logs.contains(&session_line), "{logs}");
+    assert!(logs.contains(&run_line), "{logs}");
+    assert_eq!(logs.matches("skipping a").count(), 2, "{logs}");
+}
+
+#[tokio::test]
+async fn reaping_skips_and_logs_unreadable_rows_even_when_they_fill_the_batch() {
+    let Some((settings, store)) = migrated().await else {
+        return;
+    };
+    let sessions = expired_runs(&settings, false).await;
+    corrupt(&settings, UNREADABLE_SESSION, &sessions[0]).await;
+    corrupt(&settings, UNREADABLE_RUN, &sessions[1]).await;
+    let before = (
+        metas(&settings, &sessions[0]).await,
+        metas(&settings, &sessions[1]).await,
+    );
+
+    let logs = Lines::default();
+    let _guard = logs.capture();
+    for run in ["run-2", "run-3"] {
+        let reaped = store.reap_expired(1).await.unwrap();
+        let runs: Vec<_> = reaped.iter().map(|done| done.run.as_str()).collect();
+        assert_eq!(runs, [run]);
+        assert_skips_logged(&logs.take(), &sessions);
+    }
+    assert!(store.reap_expired(10).await.unwrap().is_empty());
+    assert_skips_logged(&logs.take(), &sessions);
+    let after = (
+        metas(&settings, &sessions[0]).await,
+        metas(&settings, &sessions[1]).await,
+    );
+    assert_eq!(before, after);
+}
+
+#[tokio::test]
+async fn claiming_skips_and_logs_unreadable_rows_even_when_they_fill_the_batch() {
+    let Some((settings, store)) = migrated().await else {
+        return;
+    };
+    let sessions = expired_runs(&settings, true).await;
+    let requeued = PgStore::open(&settings)
+        .unwrap()
+        .with_clock(Arc::new(|| 2_000_000))
+        .reap_expired(10)
+        .await
+        .unwrap();
+    assert_eq!(requeued.len(), 4);
+    for (n, id) in sessions.iter().enumerate() {
+        let pool = admin(&settings).await;
+        sqlx::query("update sessions set updated_at = $2 where id = $1")
+            .bind(id)
+            .bind(n as i64)
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+    corrupt(&settings, UNREADABLE_SESSION, &sessions[0]).await;
+    corrupt(&settings, UNREADABLE_RUN, &sessions[1]).await;
+    let before = (
+        metas(&settings, &sessions[0]).await,
+        metas(&settings, &sessions[1]).await,
+    );
+
+    let logs = Lines::default();
+    let _guard = logs.capture();
+    for run in ["run-2", "run-3"] {
+        let claimed = store.claim_queued("pod", 1, &[]).await.unwrap();
+        let runs: Vec<_> = claimed.iter().map(|claim| claim.run.id.as_str()).collect();
+        assert_eq!(runs, [run]);
+        assert_skips_logged(&logs.take(), &sessions);
+    }
+    assert!(store.claim_queued("pod", 10, &[]).await.unwrap().is_empty());
+    assert_skips_logged(&logs.take(), &sessions);
+    let after = (
+        metas(&settings, &sessions[0]).await,
+        metas(&settings, &sessions[1]).await,
+    );
+    assert_eq!(before, after);
 }
