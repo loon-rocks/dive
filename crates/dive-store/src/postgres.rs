@@ -10,11 +10,18 @@ use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row, Transaction};
 use std::str::FromStr;
+use std::sync::LazyLock;
 use tokio::sync::OnceCell;
 
-static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| {
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.set_ignore_missing(true);
+    migrator
+});
 
 pub const POSTGRES_SCHEMA: i64 = 3;
+
+pub const POSTGRES_SCHEMA_FLOOR: i64 = 3;
 
 type Tx = Transaction<'static, Postgres>;
 
@@ -109,7 +116,7 @@ impl PgStore {
         self
     }
 
-    pub async fn migrate(&self) -> Result<(), StoreError> {
+    pub async fn migrate(&self) -> Result<i64, StoreError> {
         MIGRATOR
             .run(&self.pool)
             .await
@@ -152,25 +159,21 @@ impl PgStore {
         Ok(Missing { role, grants })
     }
 
-    pub async fn check(&self) -> Result<(), StoreError> {
-        let found = self.schema().await?;
-        match found {
-            Some(POSTGRES_SCHEMA) => Ok(()),
+    pub async fn check(&self) -> Result<i64, StoreError> {
+        match self.schema().await? {
+            Some(found) if found >= POSTGRES_SCHEMA_FLOOR => Ok(found),
             None => Err(StoreError(format!(
                 "the postgres database has no Dive schema; run `dive store migrate` or start `dive serve`, which migrate to schema {POSTGRES_SCHEMA}"
             ))),
-            Some(found) if found < POSTGRES_SCHEMA => Err(StoreError(format!(
-                "the postgres database is at Dive schema {found} and this Dive needs {POSTGRES_SCHEMA}; run `dive store migrate`"
-            ))),
             Some(found) => Err(StoreError(format!(
-                "the postgres database is at Dive schema {found}, newer than this Dive reads ({POSTGRES_SCHEMA}); upgrade Dive"
+                "the postgres database is at Dive schema {found} and this Dive needs {POSTGRES_SCHEMA_FLOOR} or later; run `dive store migrate`"
             ))),
         }
     }
 
     async fn ready(&self) -> Result<(), StoreError> {
         self.checked
-            .get_or_init(|| async { self.check().await.map_err(|e| e.0) })
+            .get_or_init(|| async { self.check().await.map(drop).map_err(|e| e.0) })
             .await
             .clone()
             .map_err(StoreError)
