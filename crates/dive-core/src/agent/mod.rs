@@ -874,8 +874,6 @@ mod tests {
         }
 
         let first = run_with_ids(["id-a", "id-b", "id-c", "id-d"]).await;
-        // A rerun where the model emits fresh tool_call_ids produces the
-        // exact same paths and idempotency keys.
         let rerun = run_with_ids(["rerun-1", "rerun-2", "rerun-3", "rerun-4"]).await;
 
         let expected = BTreeMap::from([

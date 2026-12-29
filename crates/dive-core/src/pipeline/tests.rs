@@ -7082,15 +7082,12 @@ async fn two_agent_steps_in_one_run_produce_distinct_deterministic_call_paths() 
         let log: RecordedPaths = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (mut pipeline, _) = pipeline(
             vec![
-                // E1 round 1: two calls to the same tool in one round.
                 multi_call_response(vec![
                     (ids[0], "app__lookup", json!({"n": 1})),
                     (ids[1], "app__lookup", json!({"n": 2})),
                 ]),
-                // E1 round 2: one call.
                 multi_call_response(vec![(ids[2], "app__lookup", json!({"n": 3}))]),
                 text(r#"{"found": 3}"#),
-                // E2 round 1: one call.
                 multi_call_response(vec![(ids[3], "app__lookup", json!({"n": 4}))]),
                 text(r#"{"found": 1}"#),
             ],
@@ -7116,9 +7113,7 @@ async fn two_agent_steps_in_one_run_produce_distinct_deterministic_call_paths() 
         paths_by_n(&log)
     }
 
-    // Empty provider IDs (OpenAI-compat missing id -> "") never collide.
     let empty_id_paths = run_once(["", "", "", ""]).await;
-    // Rerun with fresh provider IDs yields identical paths and keys.
     let rerun_paths = run_once(["call-a", "call-b", "call-c", "call-d"]).await;
 
     let expected = std::collections::BTreeMap::from([

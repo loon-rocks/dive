@@ -2237,21 +2237,16 @@ mod tests {
     async fn conversation_and_subagent_calls_produce_distinct_deterministic_paths_with_empty_ids() {
         let recorder = Arc::new(RecordingEcho(Mutex::new(Vec::new())));
         let (mut conversation, _) = conversation(vec![
-            // front round 1: direct tool call (index 0) and subagent call (index 1), both empty id.
             calls_response(vec![
                 ("", "t__echo", json!({"n": 0})),
                 ("", "agent__helper", json!({"prompt": "work"})),
             ]),
-            // helper round 1: two tool calls with empty ids.
             calls_response(vec![
                 ("", "t__echo", json!({"n": 1})),
                 ("", "t__echo", json!({"n": 2})),
             ]),
-            // helper round 2: another tool call with empty id.
             calls_response(vec![("", "t__echo", json!({"n": 3}))]),
-            // helper final answer.
             text("helped"),
-            // front final answer.
             text("done"),
         ]);
         conversation.catalog = recorder.clone();
