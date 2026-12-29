@@ -1469,7 +1469,6 @@ mod tests {
         drop(runtime1);
         drop(store1);
 
-        // Simulate a full process restart: reopen FileStore from disk and resume on a new Runtime.
         let store2: Arc<dyn Store> = Arc::new(dive_store::FileStore::open(&data_dir).unwrap());
         let entries = store2
             .load_entries(&started.session_id, None)
@@ -1576,7 +1575,6 @@ mod tests {
                     catalog: None,
                 }),
             ),
-            // Incomplete in-flight step (StepStarted without ToolCalled) must be ignored.
             entry(
                 2,
                 "run-a",
@@ -1587,7 +1585,6 @@ mod tests {
                     input: serde_json::json!({"item": "pending"}),
                 },
             ),
-            // Entry from a different run must be ignored.
             entry(
                 3,
                 "run-b",
@@ -1599,7 +1596,6 @@ mod tests {
                     is_error: false,
                 },
             ),
-            // Corrupted entries with empty path or empty tool name must be ignored.
             entry(
                 4,
                 "run-a",
@@ -1622,7 +1618,6 @@ mod tests {
                     is_error: false,
                 },
             ),
-            // Valid finished call for run-a (success).
             entry(
                 6,
                 "run-a",
@@ -1634,7 +1629,6 @@ mod tests {
                     is_error: false,
                 },
             ),
-            // Valid finished call for run-a (error).
             entry(
                 7,
                 "run-a",
@@ -1676,7 +1670,6 @@ mod tests {
         let data_dir = root.path().join("data");
         let log_file = setup_agent_workspace(root.path());
 
-        // Attempt 1: call:0 succeeds ("alpha"), call:1 errors ("fail"), then interrupts on round 2.
         let control = RunControl::new();
         let interrupt = control.clone();
         let provider1 = Arc::new(ScriptedAgentProvider::with_hook(
@@ -1709,9 +1702,6 @@ mod tests {
         drop(runtime1);
         drop(store1);
 
-        // Attempt 2 after restart:
-        // - call:0 has CHANGED arguments ("beta" instead of "alpha") -> executes fresh!
-        // - call:1 matches error call ("fail") with regenerated ID -> replays error without re-running!
         let store2: Arc<dyn Store> = Arc::new(dive_store::FileStore::open(&data_dir).unwrap());
         let provider2 = Arc::new(ScriptedAgentProvider::new(vec![
             tool_call_response(vec![

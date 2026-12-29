@@ -122,7 +122,7 @@ impl Pipeline {
         let agent_path = path.nested(&doc.tool_name(), None);
         let call_path_base = match parent_call_path {
             Some(parent) => format!("{parent}/agent:{name}"),
-            None => crate::run::step_path(&self.call_stack, &path.to_string()),
+            None => self.own_call_path(&path.to_string()),
         };
         let empty = Map::new();
         let tools = AgentTools {

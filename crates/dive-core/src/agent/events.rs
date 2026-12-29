@@ -59,9 +59,6 @@ pub trait EventSink: Send + Sync {
     ) {
     }
     fn step_committed(&self, _step: &str, _result: &Value, _branch_steps: usize) {}
-    /// A tool call inside an agent step finished and may be durably recorded
-    /// for replay when the run resumes. `call_path` is the deterministic call
-    /// key (`<prefix>/round:<round>/call:<index>`).
     fn tool_called(
         &self,
         _call_path: &str,

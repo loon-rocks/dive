@@ -455,7 +455,7 @@ impl Pipeline {
         let step_tools = StepTools {
             pipeline: &scoped,
             path,
-            call_path_base: crate::run::step_path(&self.call_stack, &path.to_string()),
+            call_path_base: self.own_call_path(&path.to_string()),
             scope,
             brief_search: !listed,
         };
