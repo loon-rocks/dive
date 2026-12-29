@@ -685,31 +685,9 @@ impl TaskTools for RegistryTools<'_> {
         let runs = calls.iter().enumerate().map(|(index, call)| {
             let call_path = crate::run::agent_call_path(&self.path_prefix, round, index);
             async move {
-                let open = crate::trace::Open::tool(&call.name)
-                    .attr("gen_ai.tool.call.id", call.id.clone())
-                    .input(&call.arguments);
-                let (outcome, traced) =
-                    crate::trace::span(crate::trace::FrameKind::Tool, open, async {
-                        self.events.tool_started(&call.name, &call.arguments);
-                        let started = std::time::Instant::now();
-                        let outcome = self.registry.invoke(&call.name, call.arguments.clone());
-                        let outcome = crate::run::in_call(call_path, outcome)
-                            .await
-                            .unwrap_or_else(|e| ToolOutcome {
-                                result: e.result(),
-                                is_error: true,
-                            });
-                        self.events
-                            .tool_finished(&call.name, started.elapsed(), outcome.is_error);
-                        outcome
-                    })
-                    .await;
-                traced.close(outcome.is_error, Some(&outcome.result));
-                ChatMessage::ToolResult {
-                    tool_call_id: call.id.clone(),
-                    content: outcome.result,
-                    is_error: outcome.is_error,
-                }
+                super::invoke_tool(self.registry, self.events, call, call_path)
+                    .await
+                    .0
             }
         });
         Ok(futures::future::join_all(runs).await)
@@ -2207,6 +2185,22 @@ mod tests {
 
     struct RecordingEcho(Mutex<Vec<(Value, Option<String>)>>);
 
+    impl RecordingEcho {
+        fn paths_by_n(&self) -> BTreeMap<i64, String> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(input, path)| {
+                    (
+                        input["n"].as_i64().unwrap(),
+                        path.clone().expect("call path in scope"),
+                    )
+                })
+                .collect()
+        }
+    }
+
     #[async_trait]
     impl ToolRegistry for RecordingEcho {
         async fn tools(&self) -> Result<Vec<ToolDef>, ToolError> {
@@ -2265,18 +2259,7 @@ mod tests {
         let turn = conversation.run_turn(&[], "front", "go").await.unwrap();
         assert_eq!(turn.text, "done");
 
-        let paths: BTreeMap<i64, String> = recorder
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(input, path)| {
-                (
-                    input["n"].as_i64().unwrap(),
-                    path.clone().expect("call path in scope"),
-                )
-            })
-            .collect();
+        let paths = recorder.paths_by_n();
         assert_eq!(
             paths,
             BTreeMap::from([
@@ -2318,20 +2301,8 @@ mod tests {
         let turn = conversation.run_turn(&[], "front", "go").await.unwrap();
         assert_eq!(turn.text, "finished");
 
-        let paths: BTreeMap<i64, String> = recorder
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(input, path)| {
-                (
-                    input["n"].as_i64().unwrap(),
-                    path.clone().expect("call path in scope"),
-                )
-            })
-            .collect();
         assert_eq!(
-            paths,
+            recorder.paths_by_n(),
             BTreeMap::from([
                 (1, "agent:front/round:1/call:0".to_string()),
                 (2, "handoff:2/agent:front/round:1/call:0".to_string()),

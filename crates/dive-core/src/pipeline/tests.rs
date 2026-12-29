@@ -7045,6 +7045,19 @@ impl ToolRegistry for PathLog {
     }
 }
 
+fn paths_by_n(log: &RecordedPaths) -> std::collections::BTreeMap<i64, String> {
+    log.lock()
+        .unwrap()
+        .iter()
+        .map(|(input, path)| {
+            (
+                input["n"].as_i64().unwrap(),
+                path.clone().expect("call path in scope"),
+            )
+        })
+        .collect()
+}
+
 fn multi_call_response(calls: Vec<(&str, &str, Value)>) -> ChatResponse {
     ChatResponse {
         content: None,
@@ -7065,7 +7078,7 @@ fn multi_call_response(calls: Vec<(&str, &str, Value)>) -> ChatResponse {
 
 #[tokio::test]
 async fn two_agent_steps_in_one_run_produce_distinct_deterministic_call_paths() {
-    let run_once = |ids: [&str; 4]| {
+    async fn run_once(ids: [&str; 4]) -> std::collections::BTreeMap<i64, String> {
         let log: RecordedPaths = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (mut pipeline, _) = pipeline(
             vec![
@@ -7096,25 +7109,12 @@ async fn two_agent_steps_in_one_run_produce_distinct_deterministic_call_paths() 
             ),
         ]))
         .unwrap();
-        async move {
-            pipeline
-                .run_explicit("q", plan, Finish::Silent, None)
-                .await
-                .unwrap();
-            let paths: std::collections::BTreeMap<i64, String> = log
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(input, path)| {
-                    (
-                        input["n"].as_i64().unwrap(),
-                        path.clone().expect("call path in scope"),
-                    )
-                })
-                .collect();
-            paths
-        }
-    };
+        pipeline
+            .run_explicit("q", plan, Finish::Silent, None)
+            .await
+            .unwrap();
+        paths_by_n(&log)
+    }
 
     // Empty provider IDs (OpenAI-compat missing id -> "") never collide.
     let empty_id_paths = run_once(["", "", "", ""]).await;
@@ -7169,17 +7169,7 @@ async fn two_named_agent_steps_in_one_run_produce_distinct_call_paths() {
         .await
         .unwrap();
 
-    let paths: std::collections::BTreeMap<i64, String> = log
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(input, path)| {
-            (
-                input["n"].as_i64().unwrap(),
-                path.clone().expect("call path in scope"),
-            )
-        })
-        .collect();
+    let paths = paths_by_n(&log);
     assert_eq!(
         paths,
         std::collections::BTreeMap::from([

@@ -48,12 +48,8 @@ impl Pipeline {
         input: Value,
         parent_call_path: Option<String>,
     ) -> Result<ToolOutcome, DispatchError> {
-        let call_path_base = match parent_call_path {
-            Some(parent) => format!("{parent}/agent:{name}"),
-            None => crate::run::step_path(&self.call_stack, &path.to_string()),
-        };
         Ok(self
-            .run_subagent_at(path, name, input, call_path_base)
+            .run_subagent_at(path, name, input, parent_call_path)
             .await?
             .outcome)
     }
@@ -64,11 +60,7 @@ impl Pipeline {
         name: &str,
         input: Value,
     ) -> Result<SubagentRun, DispatchError> {
-        let call_path_base = match crate::run::call_path() {
-            Some(parent) => format!("{parent}/agent:{name}"),
-            None => crate::run::step_path(&self.call_stack, &path.to_string()),
-        };
-        self.run_subagent_at(path, name, input, call_path_base)
+        self.run_subagent_at(path, name, input, crate::run::call_path())
             .await
     }
 
@@ -77,7 +69,7 @@ impl Pipeline {
         path: &StepPath,
         name: &str,
         input: Value,
-        call_path_base: String,
+        parent_call_path: Option<String>,
     ) -> Result<SubagentRun, DispatchError> {
         let failed = |message: String| Ok(SubagentRun::refused(message));
         if self.agent_depth >= MAX_SUBAGENT_DEPTH {
@@ -128,6 +120,10 @@ impl Pipeline {
             output_schema: doc.output_schema.clone(),
         };
         let agent_path = path.nested(&doc.tool_name(), None);
+        let call_path_base = match parent_call_path {
+            Some(parent) => format!("{parent}/agent:{name}"),
+            None => crate::run::step_path(&self.call_stack, &path.to_string()),
+        };
         let empty = Map::new();
         let tools = AgentTools {
             pipeline: &child,
@@ -236,25 +232,13 @@ struct AgentTools<'a> {
 #[async_trait]
 impl TaskTools for AgentTools<'_> {
     async fn execute(&self, calls: &[ToolCall], round: u32) -> Result<Vec<ChatMessage>, TaskError> {
-        let mut offered: Vec<(usize, &ToolCall)> = Vec::new();
-        let mut refused: Vec<(usize, ChatMessage)> = Vec::new();
-        for (index, call) in calls.iter().enumerate() {
-            if self.allowed.contains(&call.name) {
-                offered.push((index, call));
-            } else {
-                refused.push((
-                    index,
-                    ChatMessage::ToolResult {
-                        tool_call_id: call.id.clone(),
-                        content: json!({ "error": format!("tool '{}' is not available to this agent", call.name) }),
-                        is_error: true,
-                    },
-                ));
-            }
-        }
+        let (offered, refused): (Vec<_>, Vec<_>) = calls
+            .iter()
+            .enumerate()
+            .partition(|(_, call)| self.allowed.contains(&call.name));
         let executed = self
             .pipeline
-            .execute_agent_tools_indexed(
+            .execute_agent_tools(
                 &offered,
                 self.path,
                 &self.call_path_base,
@@ -263,6 +247,18 @@ impl TaskTools for AgentTools<'_> {
                 self.brief_search,
             )
             .await?;
+        let refused = refused.into_iter().map(|(index, call)| {
+            (
+                index,
+                ChatMessage::ToolResult {
+                    tool_call_id: call.id.clone(),
+                    content: json!({
+                        "error": format!("tool '{}' is not available to this agent", call.name)
+                    }),
+                    is_error: true,
+                },
+            )
+        });
         let mut results: Vec<(usize, ChatMessage)> = offered
             .into_iter()
             .map(|(index, _)| index)
