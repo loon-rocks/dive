@@ -5,7 +5,7 @@ use dive_core::run::Identity;
 use dive_core::store::{
     EntryBody, NewSession, RunStarted, RunStatus, SessionKind, StartError, StartRun, Store,
 };
-use dive_store::{PgSettings, PgStore, POSTGRES_SCHEMA};
+use dive_store::{PgSettings, PgStore, POSTGRES_SCHEMA, POSTGRES_SCHEMA_FLOOR};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -189,7 +189,7 @@ async fn two_processes_migrating_at_once_apply_each_migration_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unmigrated_or_newer_database_is_refused_naming_the_versions() {
+async fn an_unmigrated_database_is_refused_naming_the_command() {
     let Some(settings) = pg::fresh_schema().await else {
         return;
     };
@@ -197,9 +197,10 @@ async fn an_unmigrated_or_newer_database_is_refused_naming_the_versions() {
     let err = store.check().await.unwrap_err().to_string();
     assert!(err.contains("no Dive schema"), "{err}");
     assert!(err.contains("dive store migrate"), "{err}");
+}
 
-    store.migrate().await.unwrap();
-    let admin = sqlx::PgPool::connect_with(
+async fn admin(settings: &PgSettings) -> sqlx::PgPool {
+    sqlx::PgPool::connect_with(
         settings
             .url
             .parse::<sqlx::postgres::PgConnectOptions>()
@@ -207,19 +208,83 @@ async fn an_unmigrated_or_newer_database_is_refused_naming_the_versions() {
             .options([("search_path", settings.schema.as_deref().unwrap())]),
     )
     .await
-    .unwrap();
-    sqlx::query("insert into _sqlx_migrations (version, description, success, checksum, execution_time) values (99, 'future', true, '\\x00', 0)")
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_at_the_floor_is_accepted() {
+    let Some((settings, _)) = migrated().await else {
+        return;
+    };
+    let admin = admin(&settings).await;
+    sqlx::query("delete from _sqlx_migrations where version > $1")
+        .bind(POSTGRES_SCHEMA_FLOOR)
         .execute(&admin)
         .await
         .unwrap();
-    let fresh = PgStore::open(&settings).unwrap();
-    let err = fresh
+    admin.close().await;
+    let store = PgStore::open(&settings).unwrap();
+    assert_eq!(store.check().await.unwrap(), POSTGRES_SCHEMA_FLOOR);
+    session(&store).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_a_newer_dive_migrated_opens_runs_and_migrates_unchanged() {
+    let Some((settings, _)) = migrated().await else {
+        return;
+    };
+    let admin = admin(&settings).await;
+    for statement in [
+        "alter table sessions add column added_later text",
+        "alter table runs add column added_later bigint not null default 0",
+        "create table added_later (id text primary key)",
+        "insert into _sqlx_migrations (version, description, success, checksum, execution_time) values (99, 'future', true, '\\x00', 0)",
+    ] {
+        sqlx::query(statement).execute(&admin).await.unwrap();
+    }
+    admin.close().await;
+    let store = PgStore::open(&settings).unwrap();
+    let id = session(&store).await;
+    let lease = store
+        .start_run(start("r1", &id, "older", SessionKind::Chat))
+        .await
+        .unwrap();
+    store
+        .end_run(&lease, dive_core::store::RunEnded::completed(None))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_run("r1").await.unwrap().unwrap().status,
+        RunStatus::Completed
+    );
+    assert_eq!(store.migrate().await.unwrap(), 99);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_below_the_floor_is_refused_naming_the_versions() {
+    let Some((settings, _)) = migrated().await else {
+        return;
+    };
+    let admin = admin(&settings).await;
+    sqlx::query("delete from _sqlx_migrations where version >= $1")
+        .bind(POSTGRES_SCHEMA_FLOOR)
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+    let store = PgStore::open(&settings).unwrap();
+    let err = store
         .create_session(NewSession::chat("t", "chat", &ada()))
         .await
         .unwrap_err()
         .to_string();
-    assert!(err.contains("schema 99"), "{err}");
-    assert!(err.contains(&format!("({POSTGRES_SCHEMA})")), "{err}");
+    let below = POSTGRES_SCHEMA_FLOOR - 1;
+    assert!(err.contains(&format!("schema {below} ")), "{err}");
+    assert!(
+        err.contains(&format!("needs {POSTGRES_SCHEMA_FLOOR} or later")),
+        "{err}"
+    );
+    assert!(err.contains("dive store migrate"), "{err}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

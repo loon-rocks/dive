@@ -42,7 +42,18 @@ The database needs Dive's tables first. `dive serve` creates or updates them whe
 DIVE_STORAGE=postgres dive store migrate
 ```
 
-Every other command that opens the store checks the schema and refuses a database that has none, or one newer than it reads, naming both versions.
+Every other command that opens the store checks the schema. It refuses a database that has none, or one older than the oldest schema it works with, naming both versions. It accepts a newer one.
+
+### Older versions of Dive on a newer database
+
+You don't have to upgrade everything at once. A server, laptop or desktop app keeps working on a database that a newer Dive has migrated for at least 12 months after its own release. An older `dive serve` also starts on it, and leaves the schema as it is.
+
+Migrations keep that promise by expanding first and contracting later:
+
+1. **Expand.** A migration only adds: a table, an index, or a column that is nullable or has a default. Older versions of Dive ignore what they don't know.
+2. **Contract.** A migration that removes, renames or tightens something ships only when every release that depends on the old form is more than 12 months old.
+
+Upgrade any Dive older than 12 months before you migrate the database with a new release.
 
 ## A role for everyone else
 
