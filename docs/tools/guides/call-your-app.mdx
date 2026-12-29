@@ -52,6 +52,8 @@ Every call also carries:
 | `Dive-Call-Path` | Where in the run the call was made, such as `step:E3` for a plan step or `step:E3/round:1/call:0` / `agent:chat/round:1/call:0` for an agent tool call. |
 | `traceparent` | The tool call's span, when the run has a trace. |
 
+An `agent` step that was in progress when its run [resumed](/serve/overview#how-it-runs) starts again, and its model can make a different call this time. That call carries the key of the call it replaces, so a key you have seen can arrive with a different body. Store the body with the key, and answer `invalid_input` when the two don't match: the agent sees the error and can make the call again, under a different key.
+
 ## Answer from your app
 
 Return JSON on success. On failure, answer with a status and a body that names the kind of failure, so the model can tell "don't" from "try again" from "this is a bug":
