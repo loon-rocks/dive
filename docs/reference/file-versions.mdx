@@ -63,3 +63,5 @@ dive agent migrate .dive/agents/release_notes.yaml
 ## Data directory upgrades
 
 Dive upgrades an older data directory in place the first time a newer release opens it. Concurrent Dive processes wait for the upgrade to finish rather than run it twice. Afterwards, releases that don't read the new version refuse the directory, so copy it first if you may need to go back to an older Dive.
+
+Some releases add a field to a run file without a new version. An older Dive that reads the same version still opens the directory and ignores the field. When Dive updates a run file, it keeps the fields it doesn't know.

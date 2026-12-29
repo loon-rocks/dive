@@ -1,0 +1,18 @@
+{
+  "version": 5,
+  "id": "7d2e9a40-1c5b-4f83-b6d7-0e4a8c15f962",
+  "session": "a5e000000001",
+  "kind": "plan",
+  "status": "queued",
+  "first_seq": 1,
+  "tenant": "acme",
+  "owner": "ada@example.com",
+  "deployment": "app",
+  "environment": "production",
+  "started_at": 1767312000000,
+  "resumable": true,
+  "token": "eyJhbGciOiJFZERTQSJ9.e30.c2lnbmF0dXJl",
+  "answer_jtis": [
+    "answer-1"
+  ]
+}

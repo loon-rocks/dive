@@ -42,24 +42,37 @@ The database needs Dive's tables first. `dive serve` creates or updates them whe
 DIVE_STORAGE=postgres dive store migrate
 ```
 
-Every other command that opens the store checks the schema and refuses a database that has none, or one newer than it reads, naming both versions.
+Every other command that opens the store checks the schema. It refuses a database that has none, or one older than the oldest schema it works with, naming both versions. It accepts a newer one.
+
+### Older versions of Dive on a newer database
+
+You don't have to upgrade everything at once. A server, laptop or desktop app keeps working on a database that a newer Dive has migrated for at least 12 months after its own release. An older `dive serve` also starts on it, and leaves the schema as it is.
+
+Migrations keep that promise by expanding first and contracting later:
+
+1. **Expand.** A migration only adds: a table, an index, or a column that is nullable or has a default. Older versions of Dive ignore what they don't know.
+2. **Contract.** A migration that removes, renames or tightens something ships only when every release that depends on the old form is more than 12 months old.
+
+Upgrade any Dive older than 12 months before you migrate the database with a new release.
 
 ## A role for everyone else
 
 Only the role that migrates needs to create tables. Every other process, `dive` on a laptop or the desktop app included, can use a role with just these privileges:
 
-| Table | Privileges |
+| Object | Privileges |
 | --- | --- |
 | `sessions` | select, insert, update, delete |
 | `runs` | select, insert, update |
 | `entries` | select, insert |
 | `spans` | select, insert |
+| `spans_ord_seq` (sequence) | usage |
 | `tool_shapes` | select, insert, update |
 
 ```sql
 grant select, insert, update, delete on sessions to dive_app;
 grant select, insert, update on runs, tool_shapes to dive_app;
 grant select, insert on entries, spans to dive_app;
+grant usage on sequence spans_ord_seq to dive_app;
 grant select on _sqlx_migrations to dive_app;
 ```
 
@@ -78,5 +91,6 @@ tenant = "acme"
 - **Leases use the database's clock.** A run's lease expires 30 seconds after its last renewal by Postgres's `now()`, so replicas with drifting clocks agree on which runs have stopped. Replicas anchor their 25-second self-stop timer to when each lease acquisition or renewal request was sent rather than when its response arrived, so a slow database response can't keep a run alive past expiry.
 - **Reaping.** Each replica looks for expired leases when it starts and every 10 seconds. Two replicas never end the same run: each takes the expired sessions the other hasn't locked.
 - **Rows a replica can't read.** While replicas run different versions of Dive, an older one can meet a session or run row it can't read. It leaves that row unchanged, logs a warning naming the session (and the run, when the run's row is the unreadable one), and goes on to reap or resume the other runs.
+- **Updates write only what changed.** A process changing a session or run writes just the fields it changed, so fields a newer Dive added to the row stay in place when an older one updates it.
 - **Tenants.** Runs stay scoped to the token's tenant on every replica, as they are with the file store.
 - **Where sessions came from.** An app that shows a tenant's sessions, such as the desktop app over a shared database, asks the store for the deployment and environment pairs that tenant's sessions were started from, most recently used first. Postgres answers in one query over the `sessions` table's tenant index rather than by listing the sessions.

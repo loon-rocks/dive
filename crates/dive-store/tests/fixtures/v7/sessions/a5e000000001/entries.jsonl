@@ -1,0 +1,3 @@
+{"seq":1,"run_id":"7d2e9a40-1c5b-4f83-b6d7-0e4a8c15f962","at":1767312000000,"author":"run","kind":"run_started","input":{},"identity":{"user":"ada@example.com","tenant":"acme","deployment":"app","environment":"production"},"plan":{"identifier":"approve","name":"Approve","description":"Ask before labelling","steps":[{"id":"E0","toolName":"ask","input":{"prompt":"Label it?","schema":{"type":"boolean"}}}],"finish":"silent"}}
+{"seq":2,"run_id":"7d2e9a40-1c5b-4f83-b6d7-0e4a8c15f962","path":"step:E0","at":1767312001000,"author":"run","kind":"ask","question":{"prompt":"Label it?","schema":{"type":"boolean"},"default":null}}
+{"seq":3,"run_id":"7d2e9a40-1c5b-4f83-b6d7-0e4a8c15f962","path":"step:E0","at":1767312005000,"author":"ada@example.com","kind":"answer","answer":true}
