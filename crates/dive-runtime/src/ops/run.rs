@@ -499,11 +499,17 @@ pub async fn resume_plan(
     runtime: &Arc<Runtime>,
     store: &Arc<dyn Store>,
     claimed: Claimed,
+    claimed_at: tokio::time::Instant,
     control: RunControl,
     events: Arc<dyn EventSink>,
 ) -> Result<StartedRun, ResumeFailure> {
     let Claimed { lease, run: meta } = claimed;
-    let writer = RunWriter::resume(Arc::clone(store), lease, Some(control.cancel.clone()));
+    let writer = RunWriter::resume(
+        Arc::clone(store),
+        lease,
+        claimed_at,
+        Some(control.cancel.clone()),
+    );
     match prepare(runtime, store, &meta, writer, control, events).await {
         Ok(execution) => Ok(StartedRun {
             run_id: meta.id,
@@ -1247,6 +1253,7 @@ mod tests {
         flaky.fail_loads(attempts);
 
         for _ in 0..attempts {
+            let claimed_at = tokio::time::Instant::now();
             let claimed = store
                 .claim_queued("worker-a", 10, &[])
                 .await
@@ -1257,6 +1264,7 @@ mod tests {
                 &runtime,
                 &store,
                 claimed,
+                claimed_at,
                 RunControl::new(),
                 Arc::new(dive_core::NullSink),
             )
@@ -1288,6 +1296,7 @@ mod tests {
             .iter()
             .all(|entry| !matches!(entry.body, EntryBody::RunRequeued { lost: true, .. })));
 
+        let claimed_at = tokio::time::Instant::now();
         let claimed = store
             .claim_queued("worker-a", 10, &[])
             .await
@@ -1298,6 +1307,7 @@ mod tests {
             &runtime,
             &store,
             claimed,
+            claimed_at,
             RunControl::new(),
             Arc::new(dive_core::NullSink),
         )
@@ -1429,6 +1439,7 @@ mod tests {
         let (run_id, session_id) = queued_stamps_run(&runtime, &store).await;
 
         for _ in 0..2 {
+            let claimed_at = tokio::time::Instant::now();
             let claimed = store
                 .claim_queued("worker-a", 10, &[])
                 .await
@@ -1439,6 +1450,7 @@ mod tests {
                 &runtime,
                 &store,
                 claimed,
+                claimed_at,
                 RunControl::new(),
                 Arc::new(dive_core::NullSink),
             )
@@ -1456,6 +1468,7 @@ mod tests {
             assert_eq!(session.lease_holder, None);
         }
 
+        let claimed_at = tokio::time::Instant::now();
         let claimed = store
             .claim_queued("worker-a", 10, &[])
             .await
@@ -1466,6 +1479,7 @@ mod tests {
             &runtime,
             &store,
             claimed,
+            claimed_at,
             RunControl::new(),
             Arc::new(dive_core::NullSink),
         )
@@ -1508,6 +1522,7 @@ mod tests {
             .await
             .unwrap();
         store.requeue(&lease, SHUTDOWN_REASON).await.unwrap();
+        let claimed_at = tokio::time::Instant::now();
         let claimed = store
             .claim_queued("worker-b", 10, &[])
             .await
@@ -1519,6 +1534,7 @@ mod tests {
             &runtime,
             &store,
             claimed,
+            claimed_at,
             RunControl::new(),
             Arc::new(dive_core::NullSink),
         )
@@ -1549,6 +1565,7 @@ mod tests {
         let runtime = two_step_runtime(root.path());
         let store: Arc<dyn Store> = Arc::new(dive_store::MemoryStore::new());
         let (run_id, session_id) = queued_stamps_run(&runtime, &store).await;
+        let claimed_at = tokio::time::Instant::now();
         let mut claimed = store
             .claim_queued("worker-b", 10, &[])
             .await
@@ -1561,6 +1578,7 @@ mod tests {
             &runtime,
             &store,
             claimed,
+            claimed_at,
             RunControl::new(),
             Arc::new(dive_core::NullSink),
         )

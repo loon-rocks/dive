@@ -179,14 +179,23 @@ impl RunWriter {
         batching: Batching,
         timing: LeaseTiming,
     ) -> Result<Self, StartError> {
+        let acquired = tokio::time::Instant::now();
         let lease = store.start_run(start).await?;
-        Ok(Self::holding(store, lease, cancel, batching, timing))
+        Ok(Self::holding(
+            store, lease, acquired, cancel, batching, timing,
+        ))
     }
 
-    pub fn resume(store: Arc<dyn Store>, lease: Lease, cancel: Option<CancelHandle>) -> Self {
+    pub fn resume(
+        store: Arc<dyn Store>,
+        lease: Lease,
+        acquired: tokio::time::Instant,
+        cancel: Option<CancelHandle>,
+    ) -> Self {
         Self::holding(
             store,
             lease,
+            acquired,
             cancel,
             Batching::IMMEDIATE,
             LeaseTiming::STANDARD,
@@ -196,6 +205,7 @@ impl RunWriter {
     fn holding(
         store: Arc<dyn Store>,
         lease: Lease,
+        acquired: tokio::time::Instant,
         cancel: Option<CancelHandle>,
         batching: Batching,
         timing: LeaseTiming,
@@ -213,6 +223,9 @@ impl RunWriter {
             saw_cancel: AtomicBool::new(false),
             cancel_by: Mutex::new(None),
         });
+        if tokio::time::Instant::now() >= acquired + timing.self_stop_after {
+            shared.stop("no renewal succeeded in time");
+        }
         tokio::spawn(flush(
             Arc::clone(&store),
             lease.clone(),
@@ -220,7 +233,13 @@ impl RunWriter {
             rx,
             batching,
         ));
-        let renewer = tokio::spawn(renew(store, lease.clone(), Arc::clone(&shared), timing));
+        let renewer = tokio::spawn(renew(
+            store,
+            lease.clone(),
+            Arc::clone(&shared),
+            timing,
+            acquired,
+        ));
         Self {
             shared,
             session: lease.session,
@@ -373,17 +392,33 @@ async fn flush(
     }
 }
 
-async fn renew(store: Arc<dyn Store>, lease: Lease, shared: Arc<Shared>, timing: LeaseTiming) {
-    let mut last_ok = tokio::time::Instant::now();
+async fn renew(
+    store: Arc<dyn Store>,
+    lease: Lease,
+    shared: Arc<Shared>,
+    timing: LeaseTiming,
+    acquired: tokio::time::Instant,
+) {
+    let mut last_ok = acquired;
+    let mut next_attempt = acquired + timing.renew_every;
     loop {
-        tokio::time::sleep(timing.renew_every).await;
         if shared.stopped.load(Ordering::SeqCst) {
             return;
         }
         let deadline = last_ok + timing.self_stop_after;
+        tokio::time::sleep_until(next_attempt.min(deadline)).await;
+        if shared.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let attempt = tokio::time::Instant::now();
+        if attempt >= deadline {
+            shared.stop("no renewal succeeded in time");
+            return;
+        }
         match tokio::time::timeout_at(deadline, store.renew(&lease)).await {
             Ok(Ok(renewal)) => {
-                last_ok = tokio::time::Instant::now();
+                last_ok = attempt;
+                next_attempt = attempt + timing.renew_every;
                 if renewal.cancel_requested {
                     shared.cancel_seen(renewal.cancel_by);
                 }
@@ -394,10 +429,12 @@ async fn renew(store: Arc<dyn Store>, lease: Lease, shared: Arc<Shared>, timing:
             }
             Ok(Err(FenceError::Store(e))) => {
                 tracing::warn!(error = %e, "couldn't renew the run's lease");
-                if tokio::time::Instant::now() >= deadline {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
                     shared.stop("no renewal succeeded in time");
                     return;
                 }
+                next_attempt = now + timing.renew_every;
             }
             Err(_) => {
                 shared.stop("no renewal succeeded in time");
@@ -508,6 +545,10 @@ pub(crate) mod tests {
         cut: AtomicBool,
         appends_left: std::sync::atomic::AtomicUsize,
         load_failures: std::sync::atomic::AtomicUsize,
+        start_delay: Mutex<Duration>,
+        renew_delay: Mutex<Duration>,
+        claim_delay: Mutex<Duration>,
+        renews: std::sync::atomic::AtomicUsize,
     }
 
     impl Flaky {
@@ -516,16 +557,43 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn refusing_after(appends: usize) -> Self {
+            Self::wrapping(MemoryStore::new(), appends)
+        }
+
+        fn timed(origin: tokio::time::Instant) -> Self {
+            let store = MemoryStore::with_clock(Arc::new(move || {
+                1_000_000 + origin.elapsed().as_millis() as i64
+            }));
+            Self::wrapping(store, usize::MAX)
+        }
+
+        fn wrapping(inner: MemoryStore, appends: usize) -> Self {
             Self {
-                inner: MemoryStore::new(),
+                inner,
                 cut: AtomicBool::new(false),
                 appends_left: std::sync::atomic::AtomicUsize::new(appends),
                 load_failures: std::sync::atomic::AtomicUsize::new(0),
+                start_delay: Mutex::new(Duration::ZERO),
+                renew_delay: Mutex::new(Duration::ZERO),
+                claim_delay: Mutex::new(Duration::ZERO),
+                renews: std::sync::atomic::AtomicUsize::new(0),
             }
         }
 
         pub(crate) fn fail_loads(&self, count: usize) {
             self.load_failures.store(count, Ordering::SeqCst);
+        }
+
+        fn set_start_delay(&self, delay: Duration) {
+            *self.start_delay.lock().unwrap_or_else(|e| e.into_inner()) = delay;
+        }
+
+        fn set_renew_delay(&self, delay: Duration) {
+            *self.renew_delay.lock().unwrap_or_else(|e| e.into_inner()) = delay;
+        }
+
+        fn set_claim_delay(&self, delay: Duration) {
+            *self.claim_delay.lock().unwrap_or_else(|e| e.into_inner()) = delay;
         }
 
         fn refusing(&self) -> bool {
@@ -569,7 +637,12 @@ pub(crate) mod tests {
             self.inner.set_attachments(id, attachments).await
         }
         async fn start_run(&self, start: StartRun) -> Result<Lease, StartError> {
-            self.inner.start_run(start).await
+            let result = self.inner.start_run(start).await;
+            let delay = *self.start_delay.lock().unwrap_or_else(|e| e.into_inner());
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            result
         }
         async fn append(&self, lease: &Lease, entries: &[Entry]) -> Result<(), FenceError> {
             if self.cut.load(Ordering::SeqCst) {
@@ -596,7 +669,15 @@ pub(crate) mod tests {
             if self.refusing() {
                 return Err(FenceError::LeaseLost);
             }
-            self.inner.renew(lease).await
+            let result = self.inner.renew(lease).await;
+            let delay = *self.renew_delay.lock().unwrap_or_else(|e| e.into_inner());
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            if result.is_ok() {
+                self.renews.fetch_add(1, Ordering::SeqCst);
+            }
+            result
         }
         async fn end_run(&self, lease: &Lease, ended: RunEnded) -> Result<(), FenceError> {
             self.inner.end_run(lease, ended).await
@@ -630,7 +711,12 @@ pub(crate) mod tests {
             limit: usize,
             skip_tenants: &[String],
         ) -> Result<Vec<Claimed>, StoreError> {
-            self.inner.claim_queued(holder, limit, skip_tenants).await
+            let result = self.inner.claim_queued(holder, limit, skip_tenants).await;
+            let delay = *self.claim_delay.lock().unwrap_or_else(|e| e.into_inner());
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            result
         }
         async fn get_run(&self, id: &str) -> Result<Option<RunMeta>, StoreError> {
             self.inner.get_run(id).await
@@ -805,5 +891,170 @@ pub(crate) mod tests {
         );
         let written = store.load_entries(&id, None).await.unwrap();
         assert_eq!(written.last().unwrap().seq, lost.last_seq);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_renewal_response_is_timed_from_send_and_stops_before_the_lease_expires() {
+        let origin = tokio::time::Instant::now();
+        let store = Arc::new(Flaky::timed(origin));
+        let id = session(store.as_ref()).await;
+        let cancel = CancelHandle::new();
+        let writer = RunWriter::start(store.clone(), starting("r1", &id), Some(cancel.clone()))
+            .await
+            .unwrap();
+
+        // Renewal runs in the store at t=10s (setting DB expiry to t=40s),
+        // then the response is delayed 8s (> the 5s self-stop margin), arriving at t=18s.
+        store.set_renew_delay(Duration::from_secs(8));
+        while store.renews.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        settle().await;
+        assert!(origin.elapsed() >= LEASE_RENEW_EVERY + Duration::from_secs(8));
+        assert!(!writer.stopped());
+
+        // Cut off subsequent renewals; the writer must self-stop at t=35s (10s + 25s),
+        // 5s before the store's lease expires at t=40s, never overlapping an expired lease.
+        store.cut.store(true, Ordering::SeqCst);
+        while !cancel.is_cancelled() {
+            assert!(
+                store.reap_expired(10).await.unwrap().is_empty(),
+                "lease expired at {:?} before the writer stopped",
+                origin.elapsed()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(origin.elapsed() <= LEASE_RENEW_EVERY + LEASE_EXPIRES_AFTER);
+        }
+        assert!(
+            origin.elapsed()
+                <= LEASE_RENEW_EVERY + LEASE_SELF_STOP_AFTER + Duration::from_millis(200),
+            "writer stopped too late at {:?}",
+            origin.elapsed()
+        );
+        assert!(store.reap_expired(10).await.unwrap().is_empty());
+        assert!(writer.stopped());
+        assert_eq!(
+            writer.lost().expect("lost reason recorded").reason,
+            "no renewal succeeded in time"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_start_run_response_is_timed_from_send_and_stops_before_the_lease_expires() {
+        let origin = tokio::time::Instant::now();
+        let store = Arc::new(Flaky::timed(origin));
+        let id = session(store.as_ref()).await;
+        let cancel = CancelHandle::new();
+
+        // start_run sets the 30s DB lease at t=0s, then the response arrives at t=8s.
+        store.set_start_delay(Duration::from_secs(8));
+        let writer = RunWriter::start(store.clone(), starting("r1", &id), Some(cancel.clone()))
+            .await
+            .unwrap();
+        assert!(origin.elapsed() >= Duration::from_secs(8));
+        assert!(!writer.stopped());
+
+        // Cut off renewals; self-stop must fire at t=25s (not t=33s), before DB expiry at t=30s.
+        store.cut.store(true, Ordering::SeqCst);
+        while !cancel.is_cancelled() {
+            assert!(
+                store.reap_expired(10).await.unwrap().is_empty(),
+                "lease expired at {:?} before the writer stopped",
+                origin.elapsed()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(origin.elapsed() <= LEASE_EXPIRES_AFTER);
+        }
+        assert!(
+            origin.elapsed() <= LEASE_SELF_STOP_AFTER + Duration::from_millis(200),
+            "writer stopped too late at {:?}",
+            origin.elapsed()
+        );
+        assert!(store.reap_expired(10).await.unwrap().is_empty());
+        assert!(writer.stopped());
+        assert_eq!(
+            writer.lost().expect("lost reason recorded").reason,
+            "no renewal succeeded in time"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_claim_queued_response_is_timed_from_send_and_stops_before_the_lease_expires() {
+        let origin = tokio::time::Instant::now();
+        let store = Arc::new(Flaky::timed(origin));
+        let id = store
+            .create_session(NewSession::plan("p", "plan", &identity()))
+            .await
+            .unwrap()
+            .id;
+        let mut start = starting("r1", &id);
+        start.kind = SessionKind::Plan;
+        start.resumable = true;
+        let initial = RunWriter::start(store.clone(), start, None).await.unwrap();
+        initial.requeue("draining").await.unwrap();
+
+        // claim_queued sets the 30s DB lease when handled, then the response arrives 8s later.
+        store.set_claim_delay(Duration::from_secs(8));
+        let claimed_at = tokio::time::Instant::now();
+        let claimed = store
+            .claim_queued("next-holder", 1, &[])
+            .await
+            .unwrap()
+            .remove(0);
+        assert!(claimed_at.elapsed() >= Duration::from_secs(8));
+
+        let cancel = CancelHandle::new();
+        let writer = RunWriter::resume(
+            store.clone(),
+            claimed.lease,
+            claimed_at,
+            Some(cancel.clone()),
+        );
+        assert!(!writer.stopped());
+
+        store.cut.store(true, Ordering::SeqCst);
+        while !cancel.is_cancelled() {
+            assert!(
+                store.reap_expired(10).await.unwrap().is_empty(),
+                "lease expired at {:?} before the writer stopped",
+                claimed_at.elapsed()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(claimed_at.elapsed() <= LEASE_EXPIRES_AFTER);
+        }
+        assert!(
+            claimed_at.elapsed() <= LEASE_SELF_STOP_AFTER + Duration::from_millis(200),
+            "writer stopped too late at {:?}",
+            claimed_at.elapsed()
+        );
+        assert!(store.reap_expired(10).await.unwrap().is_empty());
+        assert!(writer.stopped());
+        assert_eq!(
+            writer.lost().expect("lost reason recorded").reason,
+            "no renewal succeeded in time"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_run_slower_than_self_stop_after_stops_immediately() {
+        let origin = tokio::time::Instant::now();
+        let store = Arc::new(Flaky::timed(origin));
+        let id = session(store.as_ref()).await;
+        let cancel = CancelHandle::new();
+
+        store.set_start_delay(LEASE_SELF_STOP_AFTER + Duration::from_secs(1));
+        let writer = RunWriter::start(store.clone(), starting("r1", &id), Some(cancel.clone()))
+            .await
+            .unwrap();
+        assert!(cancel.is_cancelled());
+        assert!(writer.stopped());
+        assert_eq!(
+            writer.lost().expect("lost reason recorded").reason,
+            "no renewal succeeded in time"
+        );
+        assert_eq!(
+            writer.push(NewEntry::message("user", ChatMessage::user("too late"))),
+            None
+        );
     }
 }
