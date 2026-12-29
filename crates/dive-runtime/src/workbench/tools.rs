@@ -1190,6 +1190,7 @@ pub(super) mod tests {
             packs: Default::default(),
             origin: Default::default(),
             files: None,
+            replayed_tool_calls: Arc::default(),
         })
     }
 
@@ -2156,6 +2157,7 @@ steps:
             packs: Default::default(),
             origin: Default::default(),
             files: None,
+            replayed_tool_calls: Arc::default(),
         });
         (pipeline, provider)
     }

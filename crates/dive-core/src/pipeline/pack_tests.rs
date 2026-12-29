@@ -191,6 +191,7 @@ fn pipeline() -> (Pipeline, Arc<Tools>, Arc<Recorder>) {
         packs: Arc::new(packs()),
         origin: Origin::Outside,
         files: None,
+        replayed_tool_calls: Arc::default(),
     };
     (pipeline, tools, provider)
 }

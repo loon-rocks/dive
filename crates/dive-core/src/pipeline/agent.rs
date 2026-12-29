@@ -482,6 +482,16 @@ impl Pipeline {
         })
     }
 
+    fn replayed_tool_call(
+        &self,
+        call_path: &str,
+        tool: &str,
+        input: &Value,
+    ) -> Option<&super::RecordedToolCall> {
+        let recorded = self.replayed_tool_calls.get(call_path)?;
+        (recorded.tool == tool && recorded.input == *input).then_some(recorded)
+    }
+
     /// Run one round's tool calls in parallel through `Pipeline::dispatch`.
     ///
     /// A tool *error* is not a step failure: it returns into the loop as an
@@ -508,29 +518,53 @@ impl Pipeline {
                 // anyway would get nested planning. Refuse it here, as an
                 // error the agent can recover from.
                 if call.name == PLANNER_TOOL {
-                    return (
-                        call,
-                        Err(super::DispatchError::Failed(format!(
-                            "{PLANNER_TOOL} is not available inside an agent step; \
-                             call a plan (plan__*) instead"
-                        ))),
-                    );
+                    return Ok(ChatMessage::ToolResult {
+                        tool_call_id: call.id.clone(),
+                        content: json!({
+                            "error": format!(
+                                "{PLANNER_TOOL} is not available inside an agent step; \
+                                 call a plan (plan__*) instead"
+                            )
+                        }),
+                        is_error: true,
+                    });
                 }
                 let arguments = if call.name == deferral::SEARCH_TOOL {
                     deferral::search_input(call.arguments.clone(), !brief_search)
                 } else {
                     call.arguments.clone()
                 };
-                let outcome = self
+                if let Some(recorded) = self.replayed_tool_call(&call_path, &call.name, &arguments)
+                {
+                    return Ok(ChatMessage::ToolResult {
+                        tool_call_id: call.id.clone(),
+                        content: recorded.output.clone(),
+                        is_error: recorded.is_error,
+                    });
+                }
+                let (content, is_error) = match self
                     .dispatch_with_call_path(
                         &step_path,
                         &call.name,
-                        arguments,
+                        arguments.clone(),
                         scope,
-                        Some(call_path),
+                        Some(call_path.clone()),
                     )
-                    .await;
-                (call, outcome)
+                    .await
+                {
+                    Ok(result) => (result, false),
+                    Err(super::DispatchError::Failed(message)) => {
+                        (json!({ "error": message }), true)
+                    }
+                    Err(super::DispatchError::Aborted { error }) => return Err(error),
+                };
+                self.events
+                    .tool_called(&call_path, &call.name, &arguments, &content, is_error);
+                Ok(ChatMessage::ToolResult {
+                    tool_call_id: call.id.clone(),
+                    content,
+                    is_error,
+                })
             }
         });
 
@@ -540,21 +574,10 @@ impl Pipeline {
         // `map`'s failure semantics.
         let mut abort: Option<Option<Value>> = None;
         let mut messages = Vec::with_capacity(settled.len());
-        for (call, outcome) in settled {
+        for outcome in settled {
             match outcome {
-                Ok(result) => messages.push(ChatMessage::ToolResult {
-                    tool_call_id: call.id.clone(),
-                    content: result,
-                    is_error: false,
-                }),
-                Err(super::DispatchError::Failed(message)) => {
-                    messages.push(ChatMessage::ToolResult {
-                        tool_call_id: call.id.clone(),
-                        content: json!({ "error": message }),
-                        is_error: true,
-                    });
-                }
-                Err(super::DispatchError::Aborted { error }) => {
+                Ok(message) => messages.push(message),
+                Err(error) => {
                     abort.get_or_insert(error);
                 }
             }

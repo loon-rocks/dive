@@ -76,11 +76,12 @@ Each line of `entries.jsonl` is one entry, written as soon as it finishes. Every
 | `cancel_requested` | Someone asked to cancel the run: `by`. |
 | `step_started`, `step_finished` | A plan step starting and finishing: `step` (its id, such as `E3` or `E3/do.2/E10`), then `tool` and the rendered `input` when it starts, and `output` and `is_error` when it finishes. The entry's `path` is `step:<id>`, prefixed with `plan:<name>/` for each plan the step was called from. Only runs started by [`dive serve`](/serve/overview) write them for now. |
 | `checkpoint` | A top-level plan step's result, written when the step finishes: `step`, `result`, and `branch_steps`, the steps run inside branches and bodies so far. A resumed run starts from these. Only resumable runs write them. |
+| `tool_called` | A finished tool call inside an `agent` or named `agent__*` step: `tool`, `input`, `output` and `is_error`, at the call's deterministic `path` (`<prefix>/round:<round>/call:<index>`). When a resumable run resumes an unfinished agent step, a call at the same path with the same `tool` and `input` replays this result without running the tool again. Only resumable runs write them. |
 | `run_requeued` | The run went back to the queue: `reason`, and `lost: true` when its lease ran out rather than its process shutting down. |
 | `run_resumed` | A process took the queued run and continues it: `generation`, its new lease's number. |
 | `ask` | A resumable run stopped at an `ask` step, at that step's path: `question` with the rendered `prompt`, the answer's `schema` and `default`. |
 | `answer` | The answer to the `ask` at the same path, written by the user who answered: `answer`. A resumed run gives it back to that step. |
-| `plan_started`, `plan_finished`, `item_started`, `item_finished`, `tool_called`, `compaction` | Reserved for the steps of plan runs and later features. Dive doesn't write them yet. |
+| `plan_started`, `plan_finished`, `item_started`, `item_finished`, `compaction` | Reserved for the steps of plan runs and later features. Dive doesn't write them yet. |
 
 A user's `message` entry carries `images` when images were attached to it: their [file references](/integrating/mcp/guides/images-and-files), such as `blob:sha256-….png`. Dive loads those files and sends them to the model with the message on every turn.
 

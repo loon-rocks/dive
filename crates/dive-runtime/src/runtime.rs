@@ -891,6 +891,7 @@ impl Runtime {
                 store: self.files.clone(),
                 dir: self.files_dir(),
             }),
+            replayed_tool_calls: Arc::default(),
         }))
     }
 

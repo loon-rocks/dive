@@ -59,6 +59,18 @@ pub trait EventSink: Send + Sync {
     ) {
     }
     fn step_committed(&self, _step: &str, _result: &Value, _branch_steps: usize) {}
+    /// A tool call inside an agent step finished and may be durably recorded
+    /// for replay when the run resumes. `call_path` is the deterministic call
+    /// key (`<prefix>/round:<round>/call:<index>`).
+    fn tool_called(
+        &self,
+        _call_path: &str,
+        _tool: &str,
+        _input: &Value,
+        _output: &Value,
+        _is_error: bool,
+    ) {
+    }
     fn subagent_started(&self, _run: u64, _agent: &str, _caller: &str, _input: &Value) {}
     fn subagent_finished(
         &self,
@@ -182,6 +194,19 @@ impl EventSink for TeeSink {
         self.sinks
             .iter()
             .for_each(|s| s.step_committed(step, result, branch_steps));
+    }
+
+    fn tool_called(
+        &self,
+        call_path: &str,
+        tool: &str,
+        input: &Value,
+        output: &Value,
+        is_error: bool,
+    ) {
+        self.sinks
+            .iter()
+            .for_each(|s| s.tool_called(call_path, tool, input, output, is_error));
     }
 
     fn subagent_started(&self, run: u64, agent: &str, caller: &str, input: &Value) {
@@ -313,6 +338,19 @@ mod tests {
                 call_stack.join("/")
             ));
         }
+        fn tool_called(
+            &self,
+            call_path: &str,
+            tool: &str,
+            _input: &Value,
+            _output: &Value,
+            is_error: bool,
+        ) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("called {call_path} {tool} err={is_error}"));
+        }
     }
 
     #[test]
@@ -329,9 +367,17 @@ mod tests {
             true,
             Duration::ZERO,
         );
+        tee.tool_called(
+            "step:E1/round:1/call:0",
+            "user__git_log",
+            &Value::Null,
+            &Value::Null,
+            false,
+        );
         let expected = vec![
             "start user__git_log".to_string(),
             "finish inner/E1 err=true".to_string(),
+            "called step:E1/round:1/call:0 user__git_log err=false".to_string(),
         ];
         assert_eq!(*a.0.lock().unwrap(), expected);
         assert_eq!(*b.0.lock().unwrap(), expected);

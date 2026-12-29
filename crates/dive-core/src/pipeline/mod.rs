@@ -70,7 +70,7 @@ use dive_llm::types::{ChatMessage, ChatRequest};
 use dive_llm::ModelRouter;
 use futures::StreamExt;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -122,6 +122,7 @@ pub struct Pipeline {
     pub packs: Arc<crate::packs::PackSet>,
     pub origin: crate::packs::Origin,
     pub files: Option<crate::files::named::FileSpace>,
+    pub replayed_tool_calls: Arc<BTreeMap<String, RecordedToolCall>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -201,10 +202,23 @@ pub fn is_control_step(name: &str) -> bool {
 /// bounds legitimate-but-deep chains).
 pub const MAX_PLAN_DEPTH: usize = 8;
 
+/// A finished tool call inside an agent step, recorded for guarded replay if
+/// the run resumes before the enclosing step commits a checkpoint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedToolCall {
+    pub tool: String,
+    pub input: Value,
+    pub output: Value,
+    pub is_error: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Restored {
     pub results: Map<String, Value>,
     pub branch_steps: usize,
+    /// Finished agent tool calls from prior attempts of this run, keyed by
+    /// their deterministic call path (`<prefix>/round:<round>/call:<index>`).
+    pub tool_calls: BTreeMap<String, RecordedToolCall>,
 }
 
 /// How an explicit plan finishes.
@@ -449,10 +463,13 @@ impl Pipeline {
         finish: Finish,
         input: Option<Value>,
         pack: Option<&crate::packs::PackSource>,
-        restored: Restored,
+        mut restored: Restored,
     ) -> Result<PipelineOutcome, PipelineError> {
         let mut scoped = self.clone();
         scoped.origin = crate::packs::Origin::of(pack);
+        if !restored.tool_calls.is_empty() {
+            scoped.replayed_tool_calls = Arc::new(std::mem::take(&mut restored.tool_calls));
+        }
         scoped
             .execute_explicit(query, plan, finish, input, pack, restored)
             .await
