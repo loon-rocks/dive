@@ -638,7 +638,8 @@ impl Store for PgStore {
         let mut reaped = Vec::new();
         let mut seen: Vec<String> = Vec::new();
         while reaped.len() < limit {
-            let wanted = limit - reaped.len();
+            let skipped = seen.len() - reaped.len();
+            let wanted = (limit - reaped.len()).max(skipped);
             let rows: Vec<(String, Value)> = sqlx::query_as(
                 "select id, meta from sessions where active_run is not null and lease_holder is not null and (lease_expires_at is null or lease_expires_at <= $1) and not (id = any($3)) order by lease_expires_at nulls first, id limit $2 for update skip locked",
             )
@@ -650,6 +651,9 @@ impl Store for PgStore {
             .map_err(db)?;
             let full = rows.len() >= wanted;
             for (id, meta) in rows {
+                if reaped.len() == limit {
+                    break;
+                }
                 let active = readable_active_run(&mut tx, &id, meta).await?;
                 seen.push(id);
                 let Some((mut session, mut run)) = active else {
@@ -727,7 +731,8 @@ impl Store for PgStore {
         let mut claimed = Vec::new();
         let mut seen: Vec<String> = Vec::new();
         while claimed.len() < limit {
-            let wanted = limit - claimed.len();
+            let skipped = seen.len() - claimed.len();
+            let wanted = (limit - claimed.len()).max(skipped);
             let rows: Vec<(String, Value)> = sqlx::query_as(
                 "select s.id, s.meta from runs r join sessions s on s.id = r.session_id and s.active_run = r.id where r.meta->>'status' = 'queued' and s.lease_holder is null and not (s.tenant = any($1)) and not (s.id = any($3)) order by s.updated_at, s.id limit $2 for update of s skip locked",
             )
@@ -739,6 +744,9 @@ impl Store for PgStore {
             .map_err(db)?;
             let full = rows.len() >= wanted;
             for (id, meta) in rows {
+                if claimed.len() == limit {
+                    break;
+                }
                 let active = readable_active_run(&mut tx, &id, meta).await?;
                 seen.push(id);
                 let Some((mut session, mut run)) = active else {
