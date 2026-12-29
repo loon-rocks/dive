@@ -3,7 +3,8 @@ mod pg;
 
 use dive_core::run::Identity;
 use dive_core::store::{
-    EntryBody, NewSession, RunStarted, RunStatus, SessionKind, StartError, StartRun, Store,
+    Answer, AnswerOutcome, EntryBody, NewSession, Question, RunEnded, RunStarted, RunStatus,
+    SessionKind, StartError, StartRun, Store,
 };
 use dive_store::{PgSettings, PgStore, POSTGRES_SCHEMA, POSTGRES_SCHEMA_FLOOR};
 use serde_json::json;
@@ -416,4 +417,150 @@ async fn a_role_with_the_documented_grants_runs_a_session_and_its_delete_takes_t
         left,
         vec![("sessions", 0), ("runs", 0), ("entries", 0), ("spans", 0)]
     );
+}
+
+async fn raw_pool(settings: &PgSettings) -> sqlx::PgPool {
+    sqlx::PgPool::connect_with(
+        settings
+            .url
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .unwrap()
+            .options([("search_path", settings.schema.as_deref().unwrap())]),
+    )
+    .await
+    .unwrap()
+}
+
+async fn add_unknown_fields(raw: &sqlx::PgPool, session: &str, run: &str) {
+    for (table, id) in [("sessions", session), ("runs", run)] {
+        sqlx::query(&format!(
+            "update {table} set meta = meta || $2 where id = $1"
+        ))
+        .bind(id)
+        .bind(unknown_fields())
+        .execute(raw)
+        .await
+        .unwrap();
+    }
+}
+
+fn unknown_fields() -> serde_json::Value {
+    json!({"from_newer_dive": {"nested": [1, "two"]}, "newer_null": null})
+}
+
+async fn meta_of(raw: &sqlx::PgPool, table: &str, id: &str) -> serde_json::Value {
+    sqlx::query_scalar(&format!("select meta from {table} where id = $1"))
+        .bind(id)
+        .fetch_one(raw)
+        .await
+        .unwrap()
+}
+
+async fn assert_unknown_fields_kept(raw: &sqlx::PgPool, session: &str, run: &str, after: &str) {
+    for (table, id) in [("sessions", session), ("runs", run)] {
+        let meta = meta_of(raw, table, id).await;
+        for (key, value) in unknown_fields().as_object().unwrap() {
+            assert_eq!(meta.get(key), Some(value), "{table}.{key} after {after}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fields_this_dive_does_not_know_survive_every_update() {
+    let Some((settings, store)) = migrated().await else {
+        return;
+    };
+    let raw = raw_pool(&settings).await;
+    let id = session(&store).await;
+    let mut starting = start("run-kept", &id, "pod", SessionKind::Plan);
+    starting.resumable = true;
+    let lease = store.start_run(starting).await.unwrap();
+    add_unknown_fields(&raw, &id, &lease.run).await;
+
+    store.renew(&lease).await.unwrap();
+    store.set_active_agent(&lease, "other").await.unwrap();
+    store.set_attachments(&id, &[]).await.unwrap();
+    assert_unknown_fields_kept(&raw, &id, &lease.run, "renew").await;
+
+    let question = Question {
+        path: "E1".into(),
+        prompt: "ship?".into(),
+        schema: json!({}),
+        default: None,
+    };
+    store.suspend(&lease, &question).await.unwrap();
+    assert_unknown_fields_kept(&raw, &id, &lease.run, "suspend").await;
+    let suspended = meta_of(&raw, "sessions", &id).await;
+    assert_eq!(suspended.get("lease_holder"), None);
+    assert_eq!(suspended.get("lease_expires_at"), None);
+    let columns: (Option<String>, Option<String>, Option<i64>, i64) = sqlx::query_as(
+        "select active_run, lease_holder, lease_expires_at, updated_at from sessions where id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&raw)
+    .await
+    .unwrap();
+    assert_eq!(
+        columns,
+        (
+            Some(lease.run.clone()),
+            None,
+            None,
+            suspended["updated_at"].as_i64().unwrap()
+        )
+    );
+
+    let answered = store
+        .answer(
+            &lease.run,
+            &Answer {
+                path: "E1".into(),
+                by: "ada".into(),
+                value: json!(true),
+                token: None,
+                jti: Some("jti-1".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(answered, AnswerOutcome::Queued);
+    assert_unknown_fields_kept(&raw, &id, &lease.run, "answer").await;
+    assert_eq!(meta_of(&raw, "runs", &lease.run).await.get("asking"), None);
+
+    let claimed = store.claim_queued("pod-2", 1, &[]).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_unknown_fields_kept(&raw, &id, &lease.run, "claim").await;
+
+    store.requeue(&claimed[0].lease, "drain").await.unwrap();
+    assert_unknown_fields_kept(&raw, &id, &lease.run, "requeue").await;
+
+    let claimed = store.claim_queued("pod-3", 1, &[]).await.unwrap();
+    store.request_cancel(&lease.run, "ada").await.unwrap();
+    store
+        .end_run(&claimed[0].lease, RunEnded::completed(None))
+        .await
+        .unwrap();
+    assert_unknown_fields_kept(&raw, &id, &lease.run, "end").await;
+    let run = store.get_run(&lease.run).await.unwrap().unwrap();
+    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(run.answer_jtis, vec!["jti-1".to_string()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fields_this_dive_does_not_know_survive_a_reap() {
+    let Some((settings, store)) = migrated().await else {
+        return;
+    };
+    let raw = raw_pool(&settings).await;
+    let long_ago = PgStore::open(&settings)
+        .unwrap()
+        .with_clock(Arc::new(|| 1_000_000));
+    let id = session(&long_ago).await;
+    long_ago
+        .start_run(start("run-reaped", &id, "gone", SessionKind::Plan))
+        .await
+        .unwrap();
+    add_unknown_fields(&raw, &id, "run-reaped").await;
+    assert_eq!(store.reap_expired(10).await.unwrap().len(), 1);
+    assert_unknown_fields_kept(&raw, &id, "run-reaped", "reap").await;
 }
