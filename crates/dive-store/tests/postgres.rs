@@ -3,7 +3,8 @@ mod pg;
 
 use dive_core::run::Identity;
 use dive_core::store::{
-    EntryBody, NewSession, RunStarted, RunStatus, SessionKind, StartError, StartRun, Store,
+    EntryBody, NewSession, Page, RunStarted, RunStatus, SessionFilter, SessionKind, StartError,
+    StartRun, Store,
 };
 use dive_store::{PgSettings, PgStore, POSTGRES_SCHEMA};
 use serde_json::json;
@@ -412,4 +413,32 @@ async fn postgres_replaces_nul_characters_across_text_and_jsonb_columns() {
         json!({"type": "object", "k\u{FFFD}s": "v\u{FFFD}s"})
     );
     assert_eq!(shapes[0].example, json!({"out": "a\u{FFFD}\u{FFFD}b"}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nul_in_a_tenant_or_user_is_refused_instead_of_becoming_another_identity() {
+    let Some((_, store)) = migrated().await else {
+        return;
+    };
+    for identity in [
+        Identity {
+            tenant: "acme\0".into(),
+            ..ada()
+        },
+        Identity {
+            user: "ada\0".into(),
+            ..ada()
+        },
+    ] {
+        let created = store
+            .create_session(NewSession::chat("t", "chat", &identity))
+            .await;
+        assert!(created.is_err(), "{identity:?}");
+    }
+    let replaced = SessionFilter {
+        tenant: Some("acme\u{FFFD}".into()),
+        ..SessionFilter::default()
+    };
+    let page = store.list_sessions(&replaced, Page::ALL).await.unwrap();
+    assert!(page.sessions.is_empty());
 }

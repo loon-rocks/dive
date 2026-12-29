@@ -294,8 +294,8 @@ async fn insert_session(tx: &mut Tx, meta: &SessionMeta) -> Result<(), StoreErro
         "insert into sessions (id, tenant, owner, kind, deployment, environment, project, active_run, lease_holder, lease_expires_at, updated_at, meta) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(&meta.id)
-    .bind(sanitize_text(&meta.tenant))
-    .bind(sanitize_text(&meta.owner))
+    .bind(&meta.tenant)
+    .bind(&meta.owner)
     .bind(kind_text(meta)?)
     .bind(sanitize_text(&meta.deployment))
     .bind(sanitize_text(&meta.environment))
