@@ -46,8 +46,12 @@ impl Pipeline {
         path: &StepPath,
         name: &str,
         input: Value,
+        parent_call_path: Option<String>,
     ) -> Result<ToolOutcome, DispatchError> {
-        Ok(self.run_subagent(path, name, input).await?.outcome)
+        Ok(self
+            .run_subagent_at(path, name, input, parent_call_path)
+            .await?
+            .outcome)
     }
 
     pub(crate) async fn run_subagent(
@@ -55,6 +59,17 @@ impl Pipeline {
         path: &StepPath,
         name: &str,
         input: Value,
+    ) -> Result<SubagentRun, DispatchError> {
+        self.run_subagent_at(path, name, input, crate::run::call_path())
+            .await
+    }
+
+    async fn run_subagent_at(
+        &self,
+        path: &StepPath,
+        name: &str,
+        input: Value,
+        parent_call_path: Option<String>,
     ) -> Result<SubagentRun, DispatchError> {
         let failed = |message: String| Ok(SubagentRun::refused(message));
         if self.agent_depth >= MAX_SUBAGENT_DEPTH {
@@ -105,10 +120,15 @@ impl Pipeline {
             output_schema: doc.output_schema.clone(),
         };
         let agent_path = path.nested(&doc.tool_name(), None);
+        let call_path_base = match parent_call_path {
+            Some(parent) => format!("{parent}/agent:{name}"),
+            None => self.own_call_path(&path.to_string()),
+        };
         let empty = Map::new();
         let tools = AgentTools {
             pipeline: &child,
             path: &agent_path,
+            call_path_base,
             scope: &empty,
             allowed: &allowed,
             brief_search: !deferral::lists_search(&doc.tool_names()),
@@ -203,6 +223,7 @@ impl SubagentRun {
 struct AgentTools<'a> {
     pipeline: &'a Pipeline,
     path: &'a StepPath,
+    call_path_base: String,
     scope: &'a Map<String, Value>,
     allowed: &'a BTreeSet<String>,
     brief_search: bool,
@@ -211,27 +232,40 @@ struct AgentTools<'a> {
 #[async_trait]
 impl TaskTools for AgentTools<'_> {
     async fn execute(&self, calls: &[ToolCall], round: u32) -> Result<Vec<ChatMessage>, TaskError> {
-        let (offered, refused): (Vec<ToolCall>, Vec<ToolCall>) = calls
+        let (offered, refused): (Vec<_>, Vec<_>) = calls
             .iter()
-            .cloned()
-            .partition(|call| self.allowed.contains(&call.name));
-        let mut results = self
+            .enumerate()
+            .partition(|(_, call)| self.allowed.contains(&call.name));
+        let executed = self
             .pipeline
-            .execute_agent_tools(&offered, self.path, round, self.scope, self.brief_search)
+            .execute_agent_tools(
+                &offered,
+                self.path,
+                &self.call_path_base,
+                round,
+                self.scope,
+                self.brief_search,
+            )
             .await?;
-        results.extend(refused.into_iter().map(|call| ChatMessage::ToolResult {
-            tool_call_id: call.id,
-            content: json!({ "error": format!("tool '{}' is not available to this agent", call.name) }),
-            is_error: true,
-        }));
-        let position = |message: &ChatMessage| match message {
-            ChatMessage::ToolResult { tool_call_id, .. } => calls
-                .iter()
-                .position(|call| &call.id == tool_call_id)
-                .unwrap_or(usize::MAX),
-            _ => usize::MAX,
-        };
-        results.sort_by_key(position);
-        Ok(results)
+        let refused = refused.into_iter().map(|(index, call)| {
+            (
+                index,
+                ChatMessage::ToolResult {
+                    tool_call_id: call.id.clone(),
+                    content: json!({
+                        "error": format!("tool '{}' is not available to this agent", call.name)
+                    }),
+                    is_error: true,
+                },
+            )
+        });
+        let mut results: Vec<(usize, ChatMessage)> = offered
+            .into_iter()
+            .map(|(index, _)| index)
+            .zip(executed)
+            .chain(refused)
+            .collect();
+        results.sort_by_key(|(index, _)| *index);
+        Ok(results.into_iter().map(|(_, message)| message).collect())
     }
 }

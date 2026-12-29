@@ -441,6 +441,7 @@ async fn run_shot(root: &Path, spec: ShotSpec) -> Result<String> {
         packs: Arc::new(pack_set),
         origin: Default::default(),
         files: None,
+        replayed_tool_calls: Arc::default(),
     });
 
     let attachment = Arc::new(

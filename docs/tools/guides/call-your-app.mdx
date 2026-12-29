@@ -49,8 +49,10 @@ Every call also carries:
 | --- | --- |
 | `Idempotency-Key` | The same on every retry of the call. Use it to make a write happen once. |
 | `Dive-Run-Id` | The run's id, which is the start token's `jti`. |
-| `Dive-Call-Path` | Where in the run the call was made, such as `step:E3` or `call:toolu_01`. |
+| `Dive-Call-Path` | Where in the run the call was made, such as `step:E3` for a plan step, `step:E3/plan:file_issue/step:E1` for a step of a plan that step called, or `step:E3/round:1/call:0` / `agent:chat/round:1/call:0` for an agent tool call. |
 | `traceparent` | The tool call's span, when the run has a trace. |
+
+An `agent` step that was in progress when its run [resumed](/serve/overview#how-it-runs) starts again. A finished call that its model repeats exactly is answered from the run's entries and never reaches your app. A different call in the same place carries the key of the call it replaces, so a key you have seen can arrive with a different body. Store the body with the key, and answer `invalid_input` when the two don't match: the agent sees the error and can make the call again, under a different key.
 
 ## Answer from your app
 

@@ -70,7 +70,7 @@ use dive_llm::types::{ChatMessage, ChatRequest};
 use dive_llm::ModelRouter;
 use futures::StreamExt;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -122,6 +122,7 @@ pub struct Pipeline {
     pub packs: Arc<crate::packs::PackSet>,
     pub origin: crate::packs::Origin,
     pub files: Option<crate::files::named::FileSpace>,
+    pub replayed_tool_calls: Arc<BTreeMap<String, RecordedToolCall>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -201,10 +202,19 @@ pub fn is_control_step(name: &str) -> bool {
 /// bounds legitimate-but-deep chains).
 pub const MAX_PLAN_DEPTH: usize = 8;
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedToolCall {
+    pub tool: String,
+    pub input: Value,
+    pub output: Value,
+    pub is_error: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Restored {
     pub results: Map<String, Value>,
     pub branch_steps: usize,
+    pub tool_calls: BTreeMap<String, RecordedToolCall>,
 }
 
 /// How an explicit plan finishes.
@@ -449,10 +459,13 @@ impl Pipeline {
         finish: Finish,
         input: Option<Value>,
         pack: Option<&crate::packs::PackSource>,
-        restored: Restored,
+        mut restored: Restored,
     ) -> Result<PipelineOutcome, PipelineError> {
         let mut scoped = self.clone();
         scoped.origin = crate::packs::Origin::of(pack);
+        if !restored.tool_calls.is_empty() {
+            scoped.replayed_tool_calls = Arc::new(std::mem::take(&mut restored.tool_calls));
+        }
         scoped
             .execute_explicit(query, plan, finish, input, pack, restored)
             .await
@@ -567,6 +580,16 @@ impl Pipeline {
             child.origin = crate::packs::Origin::Outside;
         }
         child
+    }
+
+    fn own_call_path(&self, path: &str) -> String {
+        match crate::run::call_path() {
+            Some(caller) => {
+                let plan = &self.call_stack[self.call_stack.len().saturating_sub(1)..];
+                format!("{caller}/{}", crate::run::step_path(plan, path))
+            }
+            None => crate::run::step_path(&self.call_stack, path),
+        }
     }
 
     fn depth_guard(&self, entering: &str) -> Option<PlanCall> {
@@ -1158,6 +1181,18 @@ impl Pipeline {
         rendered: Value,
         scope: &Map<String, Value>,
     ) -> Result<Value, DispatchError> {
+        self.dispatch_with_call_path(path, tool_name, rendered, scope, None)
+            .await
+    }
+
+    pub(super) async fn dispatch_with_call_path(
+        &self,
+        path: &StepPath,
+        tool_name: &str,
+        rendered: Value,
+        scope: &Map<String, Value>,
+        call_path: Option<String>,
+    ) -> Result<Value, DispatchError> {
         let path_text = path.to_string();
         // The input is moved into the invocation; keep a copy for the
         // error-consult context (gated runs only).
@@ -1200,10 +1235,14 @@ impl Pipeline {
             self.events
                 .step_started(&self.call_stack, &path_text, tool_name, &rendered);
             self.events.tool_started(tool_name, &rendered);
+            let own_call_path = call_path
+                .clone()
+                .unwrap_or_else(|| self.own_call_path(&path_text));
             let outcome = if let Some(message) = self.packs.refusal(&self.origin, tool_name) {
                 native_tools::tool_error(message)
             } else if let Some(identifier) = self.packs.plan_target(tool_name) {
-                let call = self.call_plan(identifier, rendered).await;
+                let call =
+                    crate::run::in_call(own_call_path, self.call_plan(identifier, rendered)).await;
                 if call.aborted {
                     // A nested abort is already a gate decision — never re-ask.
                     return Err(DispatchError::Aborted {
@@ -1215,15 +1254,18 @@ impl Pipeline {
                     is_error: call.is_error,
                 }
             } else if let Some(name) = self.packs.agent_target(tool_name) {
-                self.call_agent(path, name, rendered).await?
+                self.call_agent(path, name, rendered, call_path).await?
             } else if is_native_tool(tool_name) {
                 CallSite::role("planner")
                     .at(&path_text)
                     .in_plans(&self.call_stack)
-                    .scope(self.call_native(tool_name, rendered))
+                    .scope(crate::run::in_call(
+                        own_call_path,
+                        Box::pin(self.call_native(tool_name, rendered)),
+                    ))
                     .await
             } else if tool_name == "plan_and_execute" {
-                let call = self.call_planner(&rendered).await;
+                let call = crate::run::in_call(own_call_path, self.call_planner(&rendered)).await;
                 if call.aborted {
                     return Err(DispatchError::Aborted {
                         error: Some(call.result),
@@ -1248,7 +1290,7 @@ impl Pipeline {
                     .at(&path_text)
                     .in_plans(&self.call_stack)
                     .scope(crate::run::in_call(
-                        crate::run::step_path(&self.call_stack, &path_text),
+                        own_call_path,
                         self.registry.invoke(tool_name, rendered),
                     ))
                     .await

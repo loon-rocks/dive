@@ -180,6 +180,7 @@ fn pipeline_with_named(
             packs: Default::default(),
             origin: Default::default(),
             files: None,
+            replayed_tool_calls: Arc::default(),
         },
         provider,
     )
@@ -7014,4 +7015,805 @@ async fn a_plan_step_tool_call_runs_under_its_step_path() {
         .await
         .unwrap();
     assert_eq!(path.lock().unwrap().as_deref(), Some("plan:triage/step:E3"));
+}
+
+type RecordedPaths = Arc<std::sync::Mutex<Vec<(Value, Option<String>)>>>;
+
+struct PathLog(RecordedPaths);
+
+#[async_trait]
+impl ToolRegistry for PathLog {
+    async fn tools(&self) -> Result<Vec<ToolDef>, ToolError> {
+        Ok(vec![ToolDef {
+            name: "app__lookup".into(),
+            description: "d".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+            output_example: None,
+            read_only: Some(true),
+            file_input: crate::tools::FileInput::Passed,
+        }])
+    }
+    async fn invoke(&self, _name: &str, input: Value) -> Result<ToolOutcome, ToolError> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((input, crate::run::call_path()));
+        Ok(ToolOutcome {
+            result: json!({"ok": true}),
+            is_error: false,
+        })
+    }
+}
+
+fn paths_by_n(log: &RecordedPaths) -> std::collections::BTreeMap<i64, String> {
+    log.lock()
+        .unwrap()
+        .iter()
+        .map(|(input, path)| {
+            (
+                input["n"].as_i64().unwrap(),
+                path.clone().expect("call path in scope"),
+            )
+        })
+        .collect()
+}
+
+fn multi_call_response(calls: Vec<(&str, &str, Value)>) -> ChatResponse {
+    ChatResponse {
+        content: None,
+        tool_calls: calls
+            .into_iter()
+            .map(|(id, name, arguments)| dive_llm::types::ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments,
+            })
+            .collect(),
+        thinking: Vec::new(),
+        structured: None,
+        stop_reason: StopReason::ToolUse,
+        usage: Usage::default(),
+    }
+}
+
+#[tokio::test]
+async fn two_agent_steps_in_one_run_produce_distinct_deterministic_call_paths() {
+    async fn run_once(ids: [&str; 4]) -> std::collections::BTreeMap<i64, String> {
+        let log: RecordedPaths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (mut pipeline, _) = pipeline(
+            vec![
+                multi_call_response(vec![
+                    (ids[0], "app__lookup", json!({"n": 1})),
+                    (ids[1], "app__lookup", json!({"n": 2})),
+                ]),
+                multi_call_response(vec![(ids[2], "app__lookup", json!({"n": 3}))]),
+                text(r#"{"found": 3}"#),
+                multi_call_response(vec![(ids[3], "app__lookup", json!({"n": 4}))]),
+                text(r#"{"found": 1}"#),
+            ],
+            Arc::new(PathLog(log.clone())),
+            1,
+        );
+        pipeline.call_stack = vec!["triage".to_string()];
+        let plan: Plan = serde_json::from_value(json!([
+            agent_step(
+                "E1",
+                json!({"prompt": "first", "tools": ["app__lookup"], "outputSchema": OUT_SCHEMA()})
+            ),
+            agent_step(
+                "E2",
+                json!({"prompt": "second", "tools": ["app__lookup"], "outputSchema": OUT_SCHEMA()})
+            ),
+        ]))
+        .unwrap();
+        pipeline
+            .run_explicit("q", plan, Finish::Silent, None)
+            .await
+            .unwrap();
+        paths_by_n(&log)
+    }
+
+    let empty_id_paths = run_once(["", "", "", ""]).await;
+    let rerun_paths = run_once(["call-a", "call-b", "call-c", "call-d"]).await;
+
+    let expected = std::collections::BTreeMap::from([
+        (1, "plan:triage/step:E1/round:1/call:0".to_string()),
+        (2, "plan:triage/step:E1/round:1/call:1".to_string()),
+        (3, "plan:triage/step:E1/round:2/call:0".to_string()),
+        (4, "plan:triage/step:E2/round:1/call:0".to_string()),
+    ]);
+    assert_eq!(empty_id_paths, expected);
+    assert_eq!(rerun_paths, expected);
+
+    let keys: std::collections::BTreeSet<String> = empty_id_paths
+        .values()
+        .map(|path| crate::http_tool::idempotency_key("run-1", path))
+        .collect();
+    assert_eq!(keys.len(), 4);
+}
+
+#[tokio::test]
+async fn two_named_agent_steps_in_one_run_produce_distinct_call_paths() {
+    let log: RecordedPaths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (mut pipeline, _) = pipeline(
+        vec![
+            multi_call_response(vec![
+                ("", "app__lookup", json!({"n": 1})),
+                ("", "app__lookup", json!({"n": 2})),
+            ]),
+            text("first done"),
+            multi_call_response(vec![("", "app__lookup", json!({"n": 3}))]),
+            text("second done"),
+        ],
+        Arc::new(PathLog(log.clone())),
+        1,
+    );
+    let helper = crate::agent::doc::builtin_agents(&[
+        "name: helper\ndescription: helps\nmodel: chat\ntools: [app__lookup]\nsystem_prompt: You help.\n",
+    ]);
+    pipeline.agents = Arc::new(crate::agent::doc::AgentSet::layered(helper, Vec::new()));
+    pipeline.call_stack = vec!["triage".to_string()];
+
+    let plan: Plan = serde_json::from_value(json!([
+        {"id": "E1", "toolName": "agent__helper", "input": {"prompt": "one"}},
+        {"id": "E2", "toolName": "agent__helper", "input": {"prompt": "two"}},
+    ]))
+    .unwrap();
+    pipeline
+        .run_explicit("q", plan, Finish::Silent, None)
+        .await
+        .unwrap();
+
+    let paths = paths_by_n(&log);
+    assert_eq!(
+        paths,
+        std::collections::BTreeMap::from([
+            (1, "plan:triage/step:E1/round:1/call:0".to_string()),
+            (2, "plan:triage/step:E1/round:1/call:1".to_string()),
+            (3, "plan:triage/step:E2/round:1/call:0".to_string()),
+        ])
+    );
+    let keys: std::collections::BTreeSet<String> = paths
+        .values()
+        .map(|path| crate::http_tool::idempotency_key("run-1", path))
+        .collect();
+    assert_eq!(keys.len(), 3);
+}
+
+#[derive(Default)]
+struct ToolCallRecorder {
+    calls: std::sync::Mutex<std::collections::BTreeMap<String, RecordedToolCall>>,
+    events: std::sync::Mutex<Vec<(String, String, bool)>>,
+}
+
+impl EventSink for ToolCallRecorder {
+    fn tool_called(
+        &self,
+        call_path: &str,
+        tool: &str,
+        input: &Value,
+        output: &Value,
+        is_error: bool,
+    ) {
+        self.events
+            .lock()
+            .unwrap()
+            .push((call_path.to_string(), tool.to_string(), is_error));
+        self.calls.lock().unwrap().insert(
+            call_path.to_string(),
+            RecordedToolCall {
+                tool: tool.to_string(),
+                input: input.clone(),
+                output: output.clone(),
+                is_error,
+            },
+        );
+    }
+}
+
+struct MultiToolRegistry {
+    invocations: std::sync::Mutex<Vec<(String, Value)>>,
+    fail_on: Option<String>,
+}
+
+impl MultiToolRegistry {
+    fn new() -> Self {
+        Self {
+            invocations: std::sync::Mutex::new(Vec::new()),
+            fail_on: None,
+        }
+    }
+
+    fn failing(tool: &str) -> Self {
+        Self {
+            invocations: std::sync::Mutex::new(Vec::new()),
+            fail_on: Some(tool.to_string()),
+        }
+    }
+
+    fn invocations(&self) -> Vec<(String, Value)> {
+        self.invocations.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ToolRegistry for MultiToolRegistry {
+    async fn tools(&self) -> Result<Vec<ToolDef>, ToolError> {
+        let def = |name: &str| ToolDef {
+            name: name.into(),
+            description: "d".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+            output_example: None,
+            read_only: None,
+            file_input: crate::tools::FileInput::Passed,
+        };
+        Ok(vec![def("app__alpha"), def("app__beta")])
+    }
+
+    async fn invoke(&self, name: &str, input: Value) -> Result<ToolOutcome, ToolError> {
+        let seq = {
+            let mut log = self.invocations.lock().unwrap();
+            log.push((name.to_string(), input.clone()));
+            log.len()
+        };
+        if self.fail_on.as_deref() == Some(name) {
+            return Ok(ToolOutcome {
+                result: json!({"reason": "denied", "attempt": seq}),
+                is_error: true,
+            });
+        }
+        Ok(ToolOutcome {
+            result: json!({"tool": name, "input": input, "attempt": seq}),
+            is_error: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn agent_replay_reuses_matching_calls_with_changed_or_empty_ids_and_runs_missing_ones() {
+    let recorder = Arc::new(ToolCallRecorder::default());
+    let registry1 = Arc::new(MultiToolRegistry::new());
+    let (mut p1, _) = pipeline(
+        vec![
+            multi_call_response(vec![
+                ("old-0", "app__alpha", json!({"a": 1, "b": 2})),
+                ("old-1", "app__beta", json!({"x": "keep"})),
+            ]),
+            text(r#"{"found": 2}"#),
+        ],
+        registry1.clone(),
+        1,
+    );
+    p1.events = recorder.clone();
+    let plan: Plan = serde_json::from_value(json!([agent_step(
+        "E1",
+        json!({"prompt": "work", "tools": ["app__*"], "outputSchema": OUT_SCHEMA()})
+    )]))
+    .unwrap();
+    p1.run_explicit("q", plan.clone(), Finish::Silent, None)
+        .await
+        .unwrap();
+
+    let mut recorded = recorder.calls.lock().unwrap().clone();
+    assert!(recorded.contains_key("step:E1/round:1/call:0"));
+    assert!(recorded.remove("step:E1/round:1/call:1").is_some());
+
+    let recorder2 = Arc::new(ToolCallRecorder::default());
+    let registry2 = Arc::new(MultiToolRegistry::new());
+    let (mut p2, provider2) = pipeline(
+        vec![
+            multi_call_response(vec![
+                ("", "app__alpha", json!({"b": 2, "a": 1})),
+                ("fresh-1", "app__beta", json!({"x": "keep"})),
+            ]),
+            text(r#"{"found": 2}"#),
+        ],
+        registry2.clone(),
+        1,
+    );
+    p2.events = recorder2.clone();
+    p2.run_explicit_from(
+        "q",
+        plan,
+        Finish::Silent,
+        None,
+        None,
+        Restored {
+            tool_calls: recorded,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        registry2.invocations(),
+        vec![("app__beta".to_string(), json!({"x": "keep"}))]
+    );
+    assert_eq!(
+        *recorder2.events.lock().unwrap(),
+        vec![(
+            "step:E1/round:1/call:1".to_string(),
+            "app__beta".to_string(),
+            false
+        )]
+    );
+
+    let requests = provider2.requests.lock().unwrap();
+    let results: Vec<(&str, &Value, bool)> = requests[1]
+        .messages
+        .iter()
+        .filter_map(|msg| match msg {
+            ChatMessage::ToolResult {
+                tool_call_id,
+                content,
+                is_error,
+            } => Some((tool_call_id.as_str(), content, *is_error)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].0, "");
+    assert_eq!(results[0].1["tool"], "app__alpha");
+    assert_eq!(results[0].1["attempt"], 1);
+    assert!(!results[0].2);
+    assert_eq!(results[1].0, "fresh-1");
+    assert_eq!(results[1].1["tool"], "app__beta");
+    assert!(!results[1].2);
+}
+
+#[tokio::test]
+async fn agent_replay_guards_against_different_tool_arguments_or_swapped_order() {
+    let recorded = std::collections::BTreeMap::from([
+        (
+            "step:E1/round:1/call:0".to_string(),
+            RecordedToolCall {
+                tool: "app__alpha".to_string(),
+                input: json!({"n": 1}),
+                output: json!({"stale": "call0"}),
+                is_error: false,
+            },
+        ),
+        (
+            "step:E1/round:1/call:1".to_string(),
+            RecordedToolCall {
+                tool: "app__beta".to_string(),
+                input: json!({"n": 2}),
+                output: json!({"stale": "call1"}),
+                is_error: false,
+            },
+        ),
+        (
+            "step:E1/round:2/call:0".to_string(),
+            RecordedToolCall {
+                tool: "app__alpha".to_string(),
+                input: json!({"n": 10}),
+                output: json!({"stale": "round2"}),
+                is_error: false,
+            },
+        ),
+    ]);
+
+    let registry = Arc::new(MultiToolRegistry::new());
+    let (p, provider) = pipeline(
+        vec![
+            multi_call_response(vec![
+                ("r1-0", "app__beta", json!({"n": 2})),
+                ("r1-1", "app__alpha", json!({"n": 1})),
+            ]),
+            multi_call_response(vec![("r2-0", "app__alpha", json!({"n": 99}))]),
+            text(r#"{"found": 3}"#),
+        ],
+        registry.clone(),
+        1,
+    );
+    let plan: Plan = serde_json::from_value(json!([agent_step(
+        "E1",
+        json!({"prompt": "work", "tools": ["app__*"], "outputSchema": OUT_SCHEMA()})
+    )]))
+    .unwrap();
+    p.run_explicit_from(
+        "q",
+        plan,
+        Finish::Silent,
+        None,
+        None,
+        Restored {
+            tool_calls: recorded,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        registry.invocations(),
+        vec![
+            ("app__beta".to_string(), json!({"n": 2})),
+            ("app__alpha".to_string(), json!({"n": 1})),
+            ("app__alpha".to_string(), json!({"n": 99})),
+        ]
+    );
+    let requests = provider.requests.lock().unwrap();
+    for req in requests.iter() {
+        for msg in &req.messages {
+            if let ChatMessage::ToolResult { content, .. } = msg {
+                assert!(
+                    content.get("stale").is_none(),
+                    "stale recorded result leaked on mismatch: {content}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn agent_replay_preserves_error_tool_results_and_never_records_aborted_calls() {
+    let recorder = Arc::new(ToolCallRecorder::default());
+    let registry1 = Arc::new(MultiToolRegistry::failing("app__alpha"));
+    let (mut p1, _) = pipeline(
+        vec![
+            multi_call_response(vec![("err-old", "app__alpha", json!({"k": 1}))]),
+            text(r#"{"found": 0}"#),
+        ],
+        registry1.clone(),
+        1,
+    );
+    p1.events = recorder.clone();
+    let plan: Plan = serde_json::from_value(json!([agent_step(
+        "E1",
+        json!({"prompt": "work", "tools": ["app__*"], "outputSchema": OUT_SCHEMA()})
+    )]))
+    .unwrap();
+    p1.run_explicit("q", plan.clone(), Finish::Silent, None)
+        .await
+        .unwrap();
+
+    let recorded = recorder.calls.lock().unwrap().clone();
+    let err_entry = recorded
+        .get("step:E1/round:1/call:0")
+        .expect("error tool call recorded");
+    assert!(err_entry.is_error);
+    assert!(
+        err_entry.output["error"]
+            .as_str()
+            .unwrap()
+            .contains("denied"),
+        "{err_entry:?}"
+    );
+
+    let registry2 = Arc::new(MultiToolRegistry::failing("app__alpha"));
+    let (p2, provider2) = pipeline(
+        vec![
+            multi_call_response(vec![("err-new", "app__alpha", json!({"k": 1}))]),
+            text(r#"{"found": 0}"#),
+        ],
+        registry2.clone(),
+        1,
+    );
+    p2.run_explicit_from(
+        "q",
+        plan.clone(),
+        Finish::Silent,
+        None,
+        None,
+        Restored {
+            tool_calls: recorded,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(registry2.invocations().is_empty());
+    {
+        let requests = provider2.requests.lock().unwrap();
+        assert!(requests[1].messages.iter().any(|msg| matches!(
+            msg,
+            ChatMessage::ToolResult {
+                tool_call_id,
+                content,
+                is_error: true,
+            } if tool_call_id == "err-new"
+                && content["error"].as_str().is_some_and(|e| e.contains("denied"))
+        )));
+    }
+
+    struct AbortGate;
+    #[async_trait]
+    impl ExecutionGate for AbortGate {
+        async fn before_tool(&self, _ctx: GateContext<'_>) -> GateDecision {
+            GateDecision::Abort
+        }
+    }
+    let abort_recorder = Arc::new(ToolCallRecorder::default());
+    let (mut p3, _) = pipeline(
+        vec![multi_call_response(vec![(
+            "aborted-0",
+            "app__alpha",
+            json!({"k": 1}),
+        )])],
+        Arc::new(MultiToolRegistry::new()),
+        1,
+    );
+    p3.events = abort_recorder.clone();
+    p3.gate = Some(Arc::new(AbortGate));
+    let err = p3
+        .run_explicit("q", plan, Finish::Silent, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, PipelineError::Aborted { .. }));
+    assert!(abort_recorder.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn named_agent_subagent_and_nested_plan_agent_steps_replay_recorded_calls() {
+    let helper = crate::agent::doc::builtin_agents(&[
+        "name: helper\ndescription: helps\nmodel: chat\ntools: [app__alpha]\nsystem_prompt: You help.\n",
+    ]);
+    let nested_doc: doc::PlanDoc =
+        "version: 2\nidentifier: inner\nname: Inner\ndescription: d\nsteps:\n- id: A\n  tool_name: agent\n  input:\n    prompt: go\n    tools: [app__alpha]\n    outputSchema:\n      type: object\n      required: [found]\n      properties:\n        found: {type: integer}\nfinish:\n  output:\n    found: '{{A.output.found}}'\n"
+            .parse()
+            .unwrap();
+
+    let recorder = Arc::new(ToolCallRecorder::default());
+    let registry1 = Arc::new(MultiToolRegistry::new());
+    let (mut p1, _) = pipeline(
+        vec![
+            multi_call_response(vec![("h-old", "app__alpha", json!({"from": "helper"}))]),
+            text("helper done"),
+            multi_call_response(vec![("i-old", "app__alpha", json!({"from": "inner"}))]),
+            text(r#"{"found": 1}"#),
+        ],
+        registry1.clone(),
+        1,
+    );
+    p1.agents = Arc::new(crate::agent::doc::AgentSet::layered(
+        helper.clone(),
+        Vec::new(),
+    ));
+    p1.plans = Arc::new(vec![nested_doc.clone()]);
+    p1.events = recorder.clone();
+
+    let plan: Plan = serde_json::from_value(json!([
+        {"id": "E1", "toolName": "agent__helper", "input": {"prompt": "one"}},
+        {"id": "E2", "toolName": "plan__inner", "input": {}},
+    ]))
+    .unwrap();
+    p1.run_explicit("q", plan.clone(), Finish::Silent, None)
+        .await
+        .unwrap();
+
+    let recorded = recorder.calls.lock().unwrap().clone();
+    assert!(recorded.contains_key("step:E1/round:1/call:0"));
+    assert!(recorded.contains_key("step:E2/plan:inner/step:A/round:1/call:0"));
+
+    let registry2 = Arc::new(MultiToolRegistry::new());
+    let (mut p2, _) = pipeline(
+        vec![
+            multi_call_response(vec![("h-new", "app__alpha", json!({"from": "helper"}))]),
+            text("helper done"),
+            multi_call_response(vec![("i-new", "app__alpha", json!({"from": "inner"}))]),
+            text(r#"{"found": 1}"#),
+        ],
+        registry2.clone(),
+        1,
+    );
+    p2.agents = Arc::new(crate::agent::doc::AgentSet::layered(helper, Vec::new()));
+    p2.plans = Arc::new(vec![nested_doc]);
+    p2.run_explicit_from(
+        "q",
+        plan,
+        Finish::Silent,
+        None,
+        None,
+        Restored {
+            tool_calls: recorded,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        registry2.invocations().is_empty(),
+        "named agent and nested plan agent calls should replay without re-executing"
+    );
+}
+
+#[tokio::test]
+async fn nested_subagent_replays_inner_finished_call_when_subagent_resumes_midway() {
+    let sub = crate::agent::doc::builtin_agents(&[
+        "name: sub\ndescription: subagent\nmodel: chat\ntools: [app__alpha, app__beta]\nsystem_prompt: Work.\n",
+    ]);
+    let parent = crate::agent::doc::builtin_agents(&[
+        "name: parent\ndescription: parent\nmodel: chat\ntools: []\nsubagents: [sub]\nsystem_prompt: Delegate.\n",
+    ]);
+    let mut docs = sub;
+    docs.extend(parent);
+
+    let recorder = Arc::new(ToolCallRecorder::default());
+    let registry1 = Arc::new(MultiToolRegistry::new());
+    let (mut p1, _) = pipeline(
+        vec![
+            multi_call_response(vec![("p-0", "agent__sub", json!({"prompt": "go"}))]),
+            multi_call_response(vec![
+                ("s-0", "app__alpha", json!({"n": 1})),
+                ("s-1", "app__beta", json!({"n": 2})),
+            ]),
+            text("sub done"),
+            text("parent done"),
+        ],
+        registry1.clone(),
+        1,
+    );
+    p1.agents = Arc::new(crate::agent::doc::AgentSet::layered(
+        docs.clone(),
+        Vec::new(),
+    ));
+    p1.events = recorder.clone();
+    let plan: Plan = serde_json::from_value(json!([
+        {"id": "E1", "toolName": "agent__parent", "input": {"prompt": "start"}}
+    ]))
+    .unwrap();
+    p1.run_explicit("q", plan.clone(), Finish::Silent, None)
+        .await
+        .unwrap();
+
+    let mut recorded = recorder.calls.lock().unwrap().clone();
+    assert!(recorded.remove("step:E1/round:1/call:0").is_some());
+    assert!(recorded
+        .remove("step:E1/round:1/call:0/agent:sub/round:1/call:1")
+        .is_some());
+    assert!(recorded.contains_key("step:E1/round:1/call:0/agent:sub/round:1/call:0"));
+
+    let registry2 = Arc::new(MultiToolRegistry::new());
+    let (mut p2, _) = pipeline(
+        vec![
+            multi_call_response(vec![("p-new", "agent__sub", json!({"prompt": "go"}))]),
+            multi_call_response(vec![
+                ("s-new-0", "app__alpha", json!({"n": 1})),
+                ("s-new-1", "app__beta", json!({"n": 2})),
+            ]),
+            text("sub done"),
+            text("parent done"),
+        ],
+        registry2.clone(),
+        1,
+    );
+    p2.agents = Arc::new(crate::agent::doc::AgentSet::layered(docs, Vec::new()));
+    p2.run_explicit_from(
+        "q",
+        plan,
+        Finish::Silent,
+        None,
+        None,
+        Restored {
+            tool_calls: recorded,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        registry2.invocations(),
+        vec![("app__beta".to_string(), json!({"n": 2}))]
+    );
+}
+
+#[tokio::test]
+async fn each_call_of_a_plan_gives_its_steps_their_own_call_paths() {
+    let log: RecordedPaths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (mut pipeline, _) = pipeline(
+        vec![
+            multi_call_response(vec![
+                ("", "plan__file_one", json!({"n": 1})),
+                ("", "plan__file_one", json!({"n": 2})),
+            ]),
+            text(r#"{"found": 2}"#),
+        ],
+        Arc::new(PathLog(log.clone())),
+        1,
+    );
+    pipeline.plans = Arc::new(vec![plan_doc_yaml(
+        "identifier: file_one\nname: File one\ndescription: d\ninput_schema: {type: object, properties: {n: {type: integer}}, required: [n]}\nsteps:\n- id: E1\n  tool_name: app__lookup\n  input: {n: '{{input.n}}'}\nfinish: silent\n",
+    )]);
+    pipeline.call_stack = vec!["triage".to_string()];
+    let plan: Plan = serde_json::from_value(json!([
+        agent_step(
+            "E1",
+            json!({"prompt": "file", "tools": ["plan__file_one"], "outputSchema": OUT_SCHEMA()})
+        ),
+        {"id": "E2", "toolName": "map", "input": {
+            "over": [3, 4],
+            "do": {"toolName": "plan__file_one", "input": {"n": "{{item}}"}}
+        }},
+    ]))
+    .unwrap();
+    pipeline
+        .run_explicit("q", plan, Finish::Silent, None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        paths_by_n(&log),
+        std::collections::BTreeMap::from([
+            (
+                1,
+                "plan:triage/step:E1/round:1/call:0/plan:file_one/step:E1".to_string()
+            ),
+            (
+                2,
+                "plan:triage/step:E1/round:1/call:1/plan:file_one/step:E1".to_string()
+            ),
+            (
+                3,
+                "plan:triage/step:E2/do.0/plan:file_one/step:E1".to_string()
+            ),
+            (
+                4,
+                "plan:triage/step:E2/do.1/plan:file_one/step:E1".to_string()
+            ),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn a_replayed_call_never_stands_in_for_the_same_call_in_another_run_of_the_plan() {
+    let inner: doc::PlanDoc =
+        "version: 2\nidentifier: inner\nname: Inner\ndescription: d\nsteps:\n- id: A\n  tool_name: agent\n  input:\n    prompt: go\n    tools: [app__alpha]\n    outputSchema:\n      type: object\n      required: [found]\n      properties:\n        found: {type: integer}\nfinish:\n  output:\n    found: '{{A.output.found}}'\n"
+            .parse()
+            .unwrap();
+    let one_call = || {
+        vec![
+            multi_call_response(vec![("", "app__alpha", json!({"note": "done"}))]),
+            text(r#"{"found": 1}"#),
+        ]
+    };
+    let first: Plan = serde_json::from_value(json!([
+        {"id": "E1", "toolName": "plan__inner", "input": {}},
+    ]))
+    .unwrap();
+    let both: Plan = serde_json::from_value(json!([
+        {"id": "E1", "toolName": "plan__inner", "input": {}},
+        {"id": "E2", "toolName": "plan__inner", "input": {}},
+    ]))
+    .unwrap();
+
+    let recorder = Arc::new(ToolCallRecorder::default());
+    let (mut stopped, _) = pipeline(one_call(), Arc::new(MultiToolRegistry::new()), 1);
+    stopped.plans = Arc::new(vec![inner.clone()]);
+    stopped.events = recorder.clone();
+    stopped
+        .run_explicit("q", first, Finish::Silent, None)
+        .await
+        .unwrap();
+    let recorded = recorder.calls.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1);
+
+    let registry = Arc::new(MultiToolRegistry::new());
+    let (mut resumed, _) = pipeline(
+        one_call().into_iter().chain(one_call()).collect(),
+        registry.clone(),
+        1,
+    );
+    resumed.plans = Arc::new(vec![inner]);
+    resumed
+        .run_explicit_from(
+            "q",
+            both,
+            Finish::Silent,
+            None,
+            None,
+            Restored {
+                tool_calls: recorded,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        registry.invocations(),
+        vec![("app__alpha".to_string(), json!({"note": "done"}))]
+    );
 }

@@ -174,7 +174,7 @@ impl Agent {
                 }
             }
             let (results, tool_stamps): (Vec<ChatMessage>, Vec<Stamp>) = self
-                .execute_calls(&response.tool_calls)
+                .execute_calls(&response.tool_calls, iteration)
                 .await
                 .into_iter()
                 .unzip();
@@ -257,46 +257,74 @@ impl Agent {
         Err(AgentError::IncompleteStream)
     }
 
+    fn call_path_prefix(&self) -> String {
+        if let Some(outer) = crate::run::call_path() {
+            return outer;
+        }
+        match &self.call_site.path {
+            Some(path) if self.call_site.plan_stack.is_empty() => path.clone(),
+            Some(path) => crate::run::step_path(&self.call_site.plan_stack, path),
+            None => "agent".to_string(),
+        }
+    }
+
     /// Execute one round of tool calls concurrently, preserving call order
     /// in the returned messages.
-    async fn execute_calls(&self, calls: &[ToolCall]) -> Vec<(ChatMessage, Stamp)> {
-        let futures = calls.iter().map(|call| async {
-            let open = crate::trace::Open::tool(&call.name)
-                .attr("gen_ai.tool.call.id", call.id.clone())
-                .input(&call.arguments);
-            let (outcome, traced) =
-                crate::trace::span(crate::trace::FrameKind::Tool, open, async {
-                    self.events.tool_started(&call.name, &call.arguments);
-                    let started = Instant::now();
-                    let outcome = self.registry.invoke(&call.name, call.arguments.clone());
-                    let outcome = crate::run::in_call(format!("call:{}", call.id), outcome)
-                        .await
-                        .unwrap_or_else(|e| ToolOutcome {
-                            result: e.result(),
-                            is_error: true,
-                        });
-                    self.events
-                        .tool_finished(&call.name, started.elapsed(), outcome.is_error);
-                    outcome
-                })
+    async fn execute_calls(&self, calls: &[ToolCall], round: u32) -> Vec<(ChatMessage, Stamp)> {
+        let prefix = self.call_path_prefix();
+        let futures = calls.iter().enumerate().map(|(index, call)| {
+            let call_path = crate::run::agent_call_path(&prefix, round, index);
+            async move {
+                let (result, stamp) = invoke_tool(
+                    self.registry.as_ref(),
+                    self.events.as_ref(),
+                    call,
+                    call_path,
+                )
                 .await;
-            traced.close(outcome.is_error, Some(&outcome.result));
-            let ms = traced.ms();
-            let result = ChatMessage::ToolResult {
-                tool_call_id: call.id.clone(),
-                content: outcome.result,
-                is_error: outcome.is_error,
-            };
-            let stamp = Stamp {
-                ms: Some(ms),
-                usage: None,
-                span: traced.span_id(),
-            };
-            self.finished(&result, &stamp);
-            (result, stamp)
+                self.finished(&result, &stamp);
+                (result, stamp)
+            }
         });
         futures::future::join_all(futures).await
     }
+}
+
+pub(super) async fn invoke_tool(
+    registry: &dyn ToolRegistry,
+    events: &dyn EventSink,
+    call: &ToolCall,
+    call_path: String,
+) -> (ChatMessage, Stamp) {
+    let open = crate::trace::Open::tool(&call.name)
+        .attr("gen_ai.tool.call.id", call.id.clone())
+        .input(&call.arguments);
+    let (outcome, traced) = crate::trace::span(crate::trace::FrameKind::Tool, open, async {
+        events.tool_started(&call.name, &call.arguments);
+        let started = Instant::now();
+        let outcome = registry.invoke(&call.name, call.arguments.clone());
+        let outcome = crate::run::in_call(call_path, outcome)
+            .await
+            .unwrap_or_else(|e| ToolOutcome {
+                result: e.result(),
+                is_error: true,
+            });
+        events.tool_finished(&call.name, started.elapsed(), outcome.is_error);
+        outcome
+    })
+    .await;
+    traced.close(outcome.is_error, Some(&outcome.result));
+    let result = ChatMessage::ToolResult {
+        tool_call_id: call.id.clone(),
+        content: outcome.result,
+        is_error: outcome.is_error,
+    };
+    let stamp = Stamp {
+        ms: Some(traced.ms()),
+        usage: None,
+        span: traced.span_id(),
+    };
+    (result, stamp)
 }
 
 fn millis(elapsed: std::time::Duration) -> u64 {
@@ -354,6 +382,7 @@ mod tests {
 
     struct EchoRegistry {
         invocations: Mutex<Vec<(String, Value)>>,
+        call_paths: Mutex<Vec<(Value, Option<String>)>>,
         error_mode: bool,
     }
 
@@ -376,6 +405,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((name.to_string(), input.clone()));
+            self.call_paths
+                .lock()
+                .unwrap()
+                .push((input.clone(), crate::run::call_path()));
             Ok(ToolOutcome {
                 result: json!({"echoed": input}),
                 is_error: self.error_mode,
@@ -479,6 +512,7 @@ mod tests {
     ) -> (Agent, Arc<EchoRegistry>) {
         let registry = Arc::new(EchoRegistry {
             invocations: Mutex::new(Vec::new()),
+            call_paths: Mutex::new(Vec::new()),
             error_mode,
         });
         let agent = Agent {
@@ -782,5 +816,152 @@ mod tests {
         let mut messages = vec![ChatMessage::user("go")];
         let err = agent.run_turn(&mut messages).await.unwrap_err();
         assert!(matches!(err, AgentError::MaxIterations(3)));
+    }
+
+    fn tool_response_with_ids(calls: Vec<(&str, &str, Value)>) -> ChatResponse {
+        ChatResponse {
+            content: None,
+            thinking: Vec::new(),
+            tool_calls: calls
+                .into_iter()
+                .map(|(id, name, arguments)| ToolCall {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    arguments,
+                })
+                .collect(),
+            structured: None,
+            stop_reason: StopReason::ToolUse,
+            usage: Usage::default(),
+        }
+    }
+
+    fn paths_by_n(registry: &EchoRegistry) -> BTreeMap<i64, String> {
+        registry
+            .call_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(input, path)| {
+                (
+                    input["n"].as_i64().unwrap(),
+                    path.clone().expect("call path in scope"),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn tool_calls_receive_deterministic_distinct_paths_across_rounds_and_calls() {
+        async fn run_with_ids(ids: [&str; 4]) -> BTreeMap<i64, String> {
+            let (agent, registry) = agent(
+                vec![
+                    tool_response_with_ids(vec![
+                        (ids[0], "test__echo", json!({"n": 1})),
+                        (ids[1], "test__echo", json!({"n": 2})),
+                    ]),
+                    tool_response_with_ids(vec![
+                        (ids[2], "test__echo", json!({"n": 3})),
+                        (ids[3], "test__echo", json!({"n": 4})),
+                    ]),
+                    text_response("done"),
+                ],
+                false,
+            );
+            let mut messages = vec![ChatMessage::user("go")];
+            agent.run_turn(&mut messages).await.unwrap();
+            paths_by_n(&registry)
+        }
+
+        let first = run_with_ids(["id-a", "id-b", "id-c", "id-d"]).await;
+        let rerun = run_with_ids(["rerun-1", "rerun-2", "rerun-3", "rerun-4"]).await;
+
+        let expected = BTreeMap::from([
+            (1, "agent/round:1/call:0".to_string()),
+            (2, "agent/round:1/call:1".to_string()),
+            (3, "agent/round:2/call:0".to_string()),
+            (4, "agent/round:2/call:1".to_string()),
+        ]);
+        assert_eq!(first, expected);
+        assert_eq!(rerun, expected);
+
+        let keys: std::collections::BTreeSet<String> = first
+            .values()
+            .map(|path| crate::http_tool::idempotency_key("run-1", path))
+            .collect();
+        assert_eq!(keys.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn empty_provider_tool_call_ids_do_not_collide() {
+        let (agent, registry) = agent(
+            vec![
+                tool_response_with_ids(vec![
+                    ("", "test__echo", json!({"n": 1})),
+                    ("", "test__echo", json!({"n": 2})),
+                ]),
+                tool_response_with_ids(vec![("", "test__echo", json!({"n": 3}))]),
+                text_response("done"),
+            ],
+            false,
+        );
+        let mut messages = vec![ChatMessage::user("go")];
+        agent.run_turn(&mut messages).await.unwrap();
+
+        let paths = paths_by_n(&registry);
+        assert_eq!(
+            paths,
+            BTreeMap::from([
+                (1, "agent/round:1/call:0".to_string()),
+                (2, "agent/round:1/call:1".to_string()),
+                (3, "agent/round:2/call:0".to_string()),
+            ])
+        );
+        let keys: std::collections::BTreeSet<String> = paths
+            .values()
+            .map(|path| crate::http_tool::idempotency_key("run-1", path))
+            .collect();
+        assert_eq!(keys.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn enclosing_step_path_separates_agent_runs_in_the_same_run() {
+        let (agent_a, registry_a) = agent(
+            vec![
+                tool_response_with_ids(vec![("", "test__echo", json!({"n": 1}))]),
+                text_response("a"),
+            ],
+            false,
+        );
+        let (agent_b, registry_b) = agent(
+            vec![
+                tool_response_with_ids(vec![("", "test__echo", json!({"n": 1}))]),
+                text_response("b"),
+            ],
+            false,
+        );
+        let mut msgs_a = vec![ChatMessage::user("a")];
+        let mut msgs_b = vec![ChatMessage::user("b")];
+        crate::run::in_call(
+            "plan:triage/step:E1".to_string(),
+            agent_a.run_turn(&mut msgs_a),
+        )
+        .await
+        .unwrap();
+        crate::run::in_call(
+            "plan:triage/step:E2".to_string(),
+            agent_b.run_turn(&mut msgs_b),
+        )
+        .await
+        .unwrap();
+
+        let path_a = &paths_by_n(&registry_a)[&1];
+        let path_b = &paths_by_n(&registry_b)[&1];
+        assert_eq!(path_a, "plan:triage/step:E1/round:1/call:0");
+        assert_eq!(path_b, "plan:triage/step:E2/round:1/call:0");
+        assert_ne!(
+            crate::http_tool::idempotency_key("run-1", path_a),
+            crate::http_tool::idempotency_key("run-1", path_b),
+        );
     }
 }

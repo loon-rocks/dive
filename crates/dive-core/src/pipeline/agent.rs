@@ -455,6 +455,7 @@ impl Pipeline {
         let step_tools = StepTools {
             pipeline: &scoped,
             path,
+            call_path_base: self.own_call_path(&path.to_string()),
             scope,
             brief_search: !listed,
         };
@@ -481,6 +482,16 @@ impl Pipeline {
         })
     }
 
+    fn replayed_tool_call(
+        &self,
+        call_path: &str,
+        tool: &str,
+        input: &Value,
+    ) -> Option<&super::RecordedToolCall> {
+        let recorded = self.replayed_tool_calls.get(call_path)?;
+        (recorded.tool == tool && recorded.input == *input).then_some(recorded)
+    }
+
     /// Run one round's tool calls in parallel through `Pipeline::dispatch`.
     ///
     /// A tool *error* is not a step failure: it returns into the loop as an
@@ -488,40 +499,72 @@ impl Pipeline {
     /// *abort* is a hard stop and propagates.
     pub(super) async fn execute_agent_tools(
         &self,
-        calls: &[ToolCall],
+        calls: &[(usize, &ToolCall)],
         path: &StepPath,
+        call_path_base: &str,
         round: u32,
         scope: &Map<String, Value>,
         brief_search: bool,
     ) -> Result<Vec<ChatMessage>, TaskError> {
-        let futures = calls.iter().map(|call| {
+        let futures = calls.iter().map(|&(index, call)| {
             // Nested, not rebuilt from the step id: an agent inside a map
             // body must keep its item segment (E1/do.2/agent.3/tool), or
             // concurrent items report indistinguishable paths.
-            let call_path = path.nested(&format!("agent.{round}"), Some(call.name.as_str()));
+            let step_path = path.nested(&format!("agent.{round}"), Some(call.name.as_str()));
+            let call_path = crate::run::agent_call_path(call_path_base, round, index);
             async move {
                 // Advertising `plan_and_execute` is suppressed, but
                 // `dispatch` routes the bare name, so a model that emits it
                 // anyway would get nested planning. Refuse it here, as an
                 // error the agent can recover from.
                 if call.name == PLANNER_TOOL {
-                    return (
-                        call,
-                        Err(super::DispatchError::Failed(format!(
-                            "{PLANNER_TOOL} is not available inside an agent step; \
-                             call a plan (plan__*) instead"
-                        ))),
-                    );
+                    return Ok(ChatMessage::ToolResult {
+                        tool_call_id: call.id.clone(),
+                        content: json!({
+                            "error": format!(
+                                "{PLANNER_TOOL} is not available inside an agent step; \
+                                 call a plan (plan__*) instead"
+                            )
+                        }),
+                        is_error: true,
+                    });
                 }
                 let arguments = if call.name == deferral::SEARCH_TOOL {
                     deferral::search_input(call.arguments.clone(), !brief_search)
                 } else {
                     call.arguments.clone()
                 };
-                let outcome = self
-                    .dispatch(&call_path, &call.name, arguments, scope)
-                    .await;
-                (call, outcome)
+                if let Some(recorded) = self.replayed_tool_call(&call_path, &call.name, &arguments)
+                {
+                    return Ok(ChatMessage::ToolResult {
+                        tool_call_id: call.id.clone(),
+                        content: recorded.output.clone(),
+                        is_error: recorded.is_error,
+                    });
+                }
+                let (content, is_error) = match self
+                    .dispatch_with_call_path(
+                        &step_path,
+                        &call.name,
+                        arguments.clone(),
+                        scope,
+                        Some(call_path.clone()),
+                    )
+                    .await
+                {
+                    Ok(result) => (result, false),
+                    Err(super::DispatchError::Failed(message)) => {
+                        (json!({ "error": message }), true)
+                    }
+                    Err(super::DispatchError::Aborted { error }) => return Err(error),
+                };
+                self.events
+                    .tool_called(&call_path, &call.name, &arguments, &content, is_error);
+                Ok(ChatMessage::ToolResult {
+                    tool_call_id: call.id.clone(),
+                    content,
+                    is_error,
+                })
             }
         });
 
@@ -531,21 +574,10 @@ impl Pipeline {
         // `map`'s failure semantics.
         let mut abort: Option<Option<Value>> = None;
         let mut messages = Vec::with_capacity(settled.len());
-        for (call, outcome) in settled {
+        for outcome in settled {
             match outcome {
-                Ok(result) => messages.push(ChatMessage::ToolResult {
-                    tool_call_id: call.id.clone(),
-                    content: result,
-                    is_error: false,
-                }),
-                Err(super::DispatchError::Failed(message)) => {
-                    messages.push(ChatMessage::ToolResult {
-                        tool_call_id: call.id.clone(),
-                        content: json!({ "error": message }),
-                        is_error: true,
-                    });
-                }
-                Err(super::DispatchError::Aborted { error }) => {
+                Ok(message) => messages.push(message),
+                Err(error) => {
                     abort.get_or_insert(error);
                 }
             }
@@ -561,6 +593,7 @@ impl Pipeline {
 struct StepTools<'a> {
     pipeline: &'a Pipeline,
     path: &'a StepPath,
+    call_path_base: String,
     scope: &'a Map<String, Value>,
     brief_search: bool,
 }
@@ -568,8 +601,16 @@ struct StepTools<'a> {
 #[async_trait]
 impl TaskTools for StepTools<'_> {
     async fn execute(&self, calls: &[ToolCall], round: u32) -> Result<Vec<ChatMessage>, TaskError> {
+        let indexed: Vec<(usize, &ToolCall)> = calls.iter().enumerate().collect();
         self.pipeline
-            .execute_agent_tools(calls, self.path, round, self.scope, self.brief_search)
+            .execute_agent_tools(
+                &indexed,
+                self.path,
+                &self.call_path_base,
+                round,
+                self.scope,
+                self.brief_search,
+            )
             .await
     }
 }

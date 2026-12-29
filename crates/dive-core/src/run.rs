@@ -19,6 +19,14 @@ pub fn step_path(call_stack: &[String], path: &str) -> String {
         .join("/")
 }
 
+pub fn agent_call_path(prefix: &str, round: u32, index: usize) -> String {
+    if prefix.is_empty() {
+        format!("round:{round}/call:{index}")
+    } else {
+        format!("{prefix}/round:{round}/call:{index}")
+    }
+}
+
 pub async fn in_call<F: Future>(path: String, future: F) -> F::Output {
     CALL_PATH.scope(path, future).await
 }
@@ -325,5 +333,18 @@ mod tests {
             TraceParent::parse("00-00000000000000000000000000000000-00f067aa0ba902b7-01").is_none()
         );
         assert!(TraceParent::parse("garbage").is_none());
+    }
+
+    #[test]
+    fn agent_call_path_combines_prefix_round_and_call_index() {
+        assert_eq!(
+            agent_call_path("plan:triage/step:E1", 1, 0),
+            "plan:triage/step:E1/round:1/call:0"
+        );
+        assert_eq!(
+            agent_call_path("agent:chat", 2, 1),
+            "agent:chat/round:2/call:1"
+        );
+        assert_eq!(agent_call_path("", 1, 0), "round:1/call:0");
     }
 }

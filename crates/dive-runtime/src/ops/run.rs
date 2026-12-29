@@ -5,7 +5,7 @@ use dive_core::packs::Origin;
 use dive_core::pipeline::doc::{apply_schema_defaults, validate_input, PlanDoc};
 use dive_core::pipeline::{
     catalog, AskOutcome, AskRequest, ExitStatus, Interlocutor, PipelineError, PipelineOutcome,
-    Restored,
+    RecordedToolCall, Restored,
 };
 use dive_core::run::{Identity, Run, RunId, RunToken};
 use dive_core::store::{
@@ -485,6 +485,22 @@ pub fn saved(run: &RunMeta, entries: &[Entry]) -> Option<Saved> {
             EntryBody::Answer { answer } => {
                 answers.insert(entry.path.clone(), answer.clone());
             }
+            EntryBody::ToolCalled {
+                tool,
+                input,
+                output,
+                is_error,
+            } if !entry.path.is_empty() && !tool.is_empty() => {
+                restored.tool_calls.insert(
+                    entry.path.clone(),
+                    RecordedToolCall {
+                        tool: tool.clone(),
+                        input: input.clone(),
+                        output: output.clone(),
+                        is_error: *is_error,
+                    },
+                );
+            }
             _ => {}
         }
     }
@@ -807,6 +823,33 @@ impl EventSink for StepEntries {
                     branch_steps,
                 },
             ));
+        }
+    }
+
+    fn tool_called(
+        &self,
+        call_path: &str,
+        tool: &str,
+        input: &Value,
+        output: &Value,
+        is_error: bool,
+    ) {
+        if !self.checkpoints || call_path.is_empty() || tool.is_empty() {
+            return;
+        }
+        if let Some(hook) = self.hook.get() {
+            hook(
+                NewEntry::new(
+                    RUN_AUTHOR,
+                    EntryBody::ToolCalled {
+                        tool: tool.to_string(),
+                        input: input.clone(),
+                        output: output.clone(),
+                        is_error,
+                    },
+                )
+                .at_path(call_path, None),
+            );
         }
     }
 }
@@ -1209,6 +1252,540 @@ mod tests {
             true,
         );
         assert_eq!(failed.status, RunStatus::Failed);
+    }
+
+    struct ScriptedAgentProvider {
+        responses: std::sync::Mutex<Vec<dive_llm::types::ChatResponse>>,
+        requests: std::sync::Mutex<Vec<dive_llm::types::ChatRequest>>,
+        on_call: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    }
+
+    impl ScriptedAgentProvider {
+        fn new(responses: Vec<dive_llm::types::ChatResponse>) -> Self {
+            Self {
+                responses: std::sync::Mutex::new(responses),
+                requests: std::sync::Mutex::new(Vec::new()),
+                on_call: None,
+            }
+        }
+
+        fn with_hook(
+            responses: Vec<dive_llm::types::ChatResponse>,
+            on_call: Arc<dyn Fn(usize) + Send + Sync>,
+        ) -> Self {
+            Self {
+                responses: std::sync::Mutex::new(responses),
+                requests: std::sync::Mutex::new(Vec::new()),
+                on_call: Some(on_call),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl dive_llm::ChatProvider for ScriptedAgentProvider {
+        async fn chat(
+            &self,
+            req: dive_llm::types::ChatRequest,
+        ) -> Result<dive_llm::types::ChatResponse, dive_llm::LlmError> {
+            let call_index = {
+                let mut seen = self.requests.lock().unwrap();
+                seen.push(req);
+                seen.len()
+            };
+            if let Some(hook) = &self.on_call {
+                hook(call_index);
+            }
+            let next = {
+                let mut responses = self.responses.lock().unwrap();
+                (!responses.is_empty()).then(|| responses.remove(0))
+            };
+            match next {
+                Some(response) => Ok(response),
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn chat_stream(
+            &self,
+            req: dive_llm::types::ChatRequest,
+        ) -> Result<dive_llm::types::EventStream, dive_llm::LlmError> {
+            use futures::StreamExt;
+            let response = self.chat(req).await?;
+            Ok(
+                futures::stream::iter(vec![Ok(dive_llm::types::StreamEvent::Completed(response))])
+                    .boxed(),
+            )
+        }
+    }
+
+    fn tool_call_response(calls: Vec<(&str, &str, Value)>) -> dive_llm::types::ChatResponse {
+        dive_llm::types::ChatResponse {
+            content: None,
+            tool_calls: calls
+                .into_iter()
+                .map(|(id, name, arguments)| dive_llm::types::ToolCall {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    arguments,
+                })
+                .collect(),
+            thinking: Vec::new(),
+            structured: None,
+            stop_reason: dive_llm::types::StopReason::ToolUse,
+            usage: dive_llm::types::Usage::default(),
+        }
+    }
+
+    fn text_chat_response(text: &str) -> dive_llm::types::ChatResponse {
+        dive_llm::types::ChatResponse {
+            content: Some(text.to_string()),
+            tool_calls: Vec::new(),
+            thinking: Vec::new(),
+            structured: None,
+            stop_reason: dive_llm::types::StopReason::EndTurn,
+            usage: dive_llm::types::Usage::default(),
+        }
+    }
+
+    fn agent_runtime(
+        root: &std::path::Path,
+        provider: Arc<dyn dive_llm::ChatProvider>,
+    ) -> Arc<Runtime> {
+        let mut config = dive_config::Config::default();
+        config.tools.paths = vec![root.join("tools")];
+        config.plans.paths = vec![root.join("plans")];
+        let roles = dive_config::ModelRoles::from([(
+            "default",
+            dive_config::ModelChoice {
+                kind: None,
+                provider: "mock".to_string(),
+                model: "test".to_string(),
+                temperature: None,
+                description: None,
+                fallbacks: Vec::new(),
+                context_window: None,
+                images: None,
+            },
+        )]);
+        let router = dive_llm::ModelRouter::with_providers(
+            HashMap::from([("mock".to_string(), provider)]),
+            roles,
+        );
+        let options = crate::runtime::RuntimeOptions {
+            storage_backend: Some("memory".to_string()),
+            ..Default::default()
+        };
+        Arc::new(
+            Runtime::with_router(
+                config,
+                crate::packs::InstalledPacks::default(),
+                options,
+                router,
+            )
+            .unwrap()
+            .on_workspace(&crate::runtime::Workspace::new(root)),
+        )
+    }
+
+    fn setup_agent_workspace(root: &std::path::Path) -> std::path::PathBuf {
+        let tools = root.join("tools");
+        let plans = root.join("plans");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::create_dir_all(&plans).unwrap();
+        let log_file = root.join("calls.log");
+        std::fs::write(
+            tools.join("record.yaml"),
+            format!(
+                "version: 1\nname: record\ndescription: Records a call.\nkind: exec\ncommand: bash\nargs: [\"-c\", \"printf '%s\\n' \\\"$1\\\" >> {}; if [ \\\"$1\\\" = fail ]; then echo 'boom' >&2; exit 1; fi; echo '{{\\\"ok\\\": true}}'\", \"--\", \"{{{{input.item}}}}\"]\ninput_schema:\n  type: object\n  properties:\n    item: {{type: string}}\n",
+                log_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            plans.join("agent_plan.yaml"),
+            "version: 2\nidentifier: agent_plan\nname: Agent plan\ndescription: Runs an agent step.\nsteps:\n- id: E1\n  tool_name: agent\n  input:\n    prompt: Record items\n    tools: [user__record]\n    outputSchema:\n      type: object\n      required: [done]\n      properties:\n        done: {type: boolean}\nfinish:\n  output:\n    done: '{{E1.output.done}}'\n",
+        )
+        .unwrap();
+        log_file
+    }
+
+    fn read_lines(path: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn start_agent_plan() -> StartPlan {
+        StartPlan {
+            plan: "agent_plan".to_string(),
+            input: serde_json::json!({}),
+            title: None,
+            run_id: uuid::Uuid::new_v4().to_string(),
+            identity: identity(),
+            token: None,
+            resumable: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn resumed_agent_step_replays_finished_tool_call_across_restart_without_reexecution() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let log_file = setup_agent_workspace(root.path());
+
+        let control = RunControl::new();
+        let interrupt = control.clone();
+        let provider1 = Arc::new(ScriptedAgentProvider::with_hook(
+            vec![tool_call_response(vec![(
+                "old-id-0",
+                "user__record",
+                serde_json::json!({"item": "alpha"}),
+            )])],
+            Arc::new(move |call_index| {
+                if call_index == 2 {
+                    interrupt.interrupt();
+                }
+            }),
+        ));
+        let runtime1 = agent_runtime(root.path(), provider1);
+        let store1: Arc<dyn Store> = Arc::new(dive_store::FileStore::open(&data_dir).unwrap());
+        let started = start_plan(
+            &runtime1,
+            &store1,
+            start_agent_plan(),
+            control,
+            Arc::new(dive_core::NullSink),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.execution.await, RunStatus::Queued);
+        assert_eq!(
+            read_lines(&log_file),
+            vec!["alpha"],
+            "first attempt executes tool once"
+        );
+        drop(runtime1);
+        drop(store1);
+
+        let store2: Arc<dyn Store> = Arc::new(dive_store::FileStore::open(&data_dir).unwrap());
+        let entries = store2
+            .load_entries(&started.session_id, None)
+            .await
+            .unwrap();
+        assert!(
+            entries.iter().any(|entry| {
+                entry.path == "step:E1/round:1/call:0"
+                    && matches!(
+                        &entry.body,
+                        EntryBody::ToolCalled { tool, is_error: false, .. } if tool == "user__record"
+                    )
+            }),
+            "finished agent tool call must be durably recorded before restart: {entries:?}"
+        );
+
+        let provider2 = Arc::new(ScriptedAgentProvider::new(vec![
+            tool_call_response(vec![(
+                "fresh-id-99",
+                "user__record",
+                serde_json::json!({"item": "alpha"}),
+            )]),
+            text_chat_response(r#"{"done": true}"#),
+        ]));
+        let runtime2 = agent_runtime(root.path(), provider2.clone());
+        let claimed_at = tokio::time::Instant::now();
+        let claimed = store2.claim_queued("peer-2", 5, &[]).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        let resumed = resume_plan(
+            &runtime2,
+            &store2,
+            claimed.into_iter().next().unwrap(),
+            claimed_at,
+            RunControl::new(),
+            Arc::new(dive_core::NullSink),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed.execution.await, RunStatus::Completed);
+
+        assert_eq!(
+            read_lines(&log_file),
+            vec!["alpha"],
+            "resumed agent step must replay finished call without re-executing"
+        );
+
+        let requests = provider2.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].messages.iter().any(|msg| matches!(
+                msg,
+                dive_llm::types::ChatMessage::ToolResult {
+                    tool_call_id,
+                    content,
+                    is_error: false,
+                } if tool_call_id == "fresh-id-99" && content == &serde_json::json!({"ok": true})
+            )),
+            "replayed tool result must bind to current regenerated tool_call_id: {:?}",
+            requests[1].messages
+        );
+    }
+
+    #[test]
+    fn saved_restores_only_complete_tool_called_entries_for_the_matching_run() {
+        let meta = RunMeta {
+            id: "run-a".to_string(),
+            session: "sess-1".to_string(),
+            kind: SessionKind::Plan,
+            status: RunStatus::Queued,
+            first_seq: 1,
+            last_seq: None,
+            trace_id: None,
+            cancel_requested: false,
+            cancel_by: None,
+            tenant: "local".to_string(),
+            owner: "ada".to_string(),
+            deployment: "cli".to_string(),
+            environment: "local".to_string(),
+            token_expires_at: None,
+            started_at: 1,
+            ended_at: None,
+            resumable: true,
+            lost: 0,
+            token: None,
+            asking: None,
+            answer_jtis: Vec::new(),
+        };
+        let entry = |seq: u64, run_id: &str, path: &str, body: EntryBody| {
+            NewEntry::new(RUN_AUTHOR, body)
+                .at_path(path, None)
+                .into_entry(seq, run_id, 10)
+        };
+        let entries = vec![
+            entry(
+                1,
+                "run-a",
+                "",
+                EntryBody::RunStarted(RunStarted {
+                    input: serde_json::json!({}),
+                    identity: identity(),
+                    trace_id: None,
+                    plan: None,
+                    synthetic: false,
+                    catalog: None,
+                }),
+            ),
+            entry(
+                2,
+                "run-a",
+                "step:E1/agent.1/user__record",
+                EntryBody::StepStarted {
+                    step: "E1/agent.1/user__record".to_string(),
+                    tool: Some("user__record".to_string()),
+                    input: serde_json::json!({"item": "pending"}),
+                },
+            ),
+            entry(
+                3,
+                "run-b",
+                "step:E1/round:1/call:0",
+                EntryBody::ToolCalled {
+                    tool: "user__record".to_string(),
+                    input: serde_json::json!({"item": "other-run"}),
+                    output: serde_json::json!({"ok": true}),
+                    is_error: false,
+                },
+            ),
+            entry(
+                4,
+                "run-a",
+                "",
+                EntryBody::ToolCalled {
+                    tool: "user__record".to_string(),
+                    input: serde_json::json!({}),
+                    output: serde_json::json!({}),
+                    is_error: false,
+                },
+            ),
+            entry(
+                5,
+                "run-a",
+                "step:E1/round:1/call:9",
+                EntryBody::ToolCalled {
+                    tool: String::new(),
+                    input: serde_json::json!({}),
+                    output: serde_json::json!({}),
+                    is_error: false,
+                },
+            ),
+            entry(
+                6,
+                "run-a",
+                "step:E1/round:1/call:0",
+                EntryBody::ToolCalled {
+                    tool: "user__record".to_string(),
+                    input: serde_json::json!({"item": "alpha"}),
+                    output: serde_json::json!({"ok": true}),
+                    is_error: false,
+                },
+            ),
+            entry(
+                7,
+                "run-a",
+                "step:E1/round:1/call:1",
+                EntryBody::ToolCalled {
+                    tool: "user__record".to_string(),
+                    input: serde_json::json!({"item": "bad"}),
+                    output: serde_json::json!({"error": "denied"}),
+                    is_error: true,
+                },
+            ),
+        ];
+
+        let restored = saved(&meta, &entries).unwrap().restored;
+        assert_eq!(restored.tool_calls.len(), 2);
+        assert_eq!(
+            restored.tool_calls.get("step:E1/round:1/call:0"),
+            Some(&RecordedToolCall {
+                tool: "user__record".to_string(),
+                input: serde_json::json!({"item": "alpha"}),
+                output: serde_json::json!({"ok": true}),
+                is_error: false,
+            })
+        );
+        assert_eq!(
+            restored.tool_calls.get("step:E1/round:1/call:1"),
+            Some(&RecordedToolCall {
+                tool: "user__record".to_string(),
+                input: serde_json::json!({"item": "bad"}),
+                output: serde_json::json!({"error": "denied"}),
+                is_error: true,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn resumed_agent_step_handles_changed_args_and_error_replay_across_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let log_file = setup_agent_workspace(root.path());
+
+        let control = RunControl::new();
+        let interrupt = control.clone();
+        let provider1 = Arc::new(ScriptedAgentProvider::with_hook(
+            vec![tool_call_response(vec![
+                (
+                    "old-0",
+                    "user__record",
+                    serde_json::json!({"item": "alpha"}),
+                ),
+                ("old-1", "user__record", serde_json::json!({"item": "fail"})),
+            ])],
+            Arc::new(move |call_index| {
+                if call_index == 2 {
+                    interrupt.interrupt();
+                }
+            }),
+        ));
+        let runtime1 = agent_runtime(root.path(), provider1);
+        let store1: Arc<dyn Store> = Arc::new(dive_store::FileStore::open(&data_dir).unwrap());
+        let started = start_plan(
+            &runtime1,
+            &store1,
+            start_agent_plan(),
+            control,
+            Arc::new(dive_core::NullSink),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.execution.await, RunStatus::Queued);
+        drop(runtime1);
+        drop(store1);
+
+        let store2: Arc<dyn Store> = Arc::new(dive_store::FileStore::open(&data_dir).unwrap());
+        let provider2 = Arc::new(ScriptedAgentProvider::new(vec![
+            tool_call_response(vec![
+                ("new-0", "user__record", serde_json::json!({"item": "beta"})),
+                ("new-1", "user__record", serde_json::json!({"item": "fail"})),
+            ]),
+            text_chat_response(r#"{"done": true}"#),
+        ]));
+        let runtime2 = agent_runtime(root.path(), provider2.clone());
+        let claimed_at = tokio::time::Instant::now();
+        let claimed = store2.claim_queued("peer-2", 5, &[]).await.unwrap();
+        let resumed = resume_plan(
+            &runtime2,
+            &store2,
+            claimed.into_iter().next().unwrap(),
+            claimed_at,
+            RunControl::new(),
+            Arc::new(dive_core::NullSink),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed.execution.await, RunStatus::Completed);
+
+        let lines = read_lines(&log_file);
+        assert_eq!(
+            lines.len(),
+            3,
+            "attempt 1 ran alpha+fail, attempt 2 ran only beta (fail replayed): {lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("beta")));
+        assert_eq!(
+            lines.iter().filter(|l| l.contains("fail")).count(),
+            1,
+            "failed call must replay without re-executing: {lines:?}"
+        );
+
+        let requests = provider2.requests.lock().unwrap();
+        assert!(
+            requests[1].messages.iter().any(|msg| matches!(
+                msg,
+                dive_llm::types::ChatMessage::ToolResult {
+                    tool_call_id,
+                    is_error: true,
+                    ..
+                } if tool_call_id == "new-1"
+            )),
+            "replayed error result must bind to new-1 with is_error=true: {:?}",
+            requests[1].messages
+        );
+    }
+
+    #[tokio::test]
+    async fn non_resumable_plan_run_does_not_write_tool_called_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let _log_file = setup_agent_workspace(root.path());
+        let provider = Arc::new(ScriptedAgentProvider::new(vec![
+            tool_call_response(vec![(
+                "call-0",
+                "user__record",
+                serde_json::json!({"item": "alpha"}),
+            )]),
+            text_chat_response(r#"{"done": true}"#),
+        ]));
+        let runtime = agent_runtime(root.path(), provider);
+        let store: Arc<dyn Store> = Arc::new(dive_store::MemoryStore::new());
+        let mut request = start_agent_plan();
+        request.resumable = false;
+        let started = start_plan(
+            &runtime,
+            &store,
+            request,
+            RunControl::new(),
+            Arc::new(dive_core::NullSink),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.execution.await, RunStatus::Completed);
+        let entries = store.load_entries(&started.session_id, None).await.unwrap();
+        assert!(
+            entries
+                .iter()
+                .all(|entry| !matches!(entry.body, EntryBody::ToolCalled { .. })),
+            "non-resumable runs should not write tool_called entries: {entries:?}"
+        );
     }
 
     async fn queued_stamps_run(runtime: &Runtime, store: &Arc<dyn Store>) -> (String, String) {

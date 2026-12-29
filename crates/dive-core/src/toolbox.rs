@@ -244,6 +244,7 @@ mod tests {
             packs: Default::default(),
             origin: Default::default(),
             files: None,
+            replayed_tool_calls: Arc::default(),
         });
         (AgentToolbox::new(base.clone(), pipeline, vec![doc]), base)
     }
