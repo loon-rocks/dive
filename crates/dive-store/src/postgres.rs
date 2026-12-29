@@ -91,13 +91,15 @@ fn sanitize_text(text: &str) -> Cow<'_, str> {
     }
 }
 
+fn sanitize_string(text: &mut String) {
+    if text.contains('\0') {
+        *text = text.replace('\0', NUL_REPLACEMENT);
+    }
+}
+
 fn sanitize_json(value: &mut Value) {
     match value {
-        Value::String(text) => {
-            if text.contains('\0') {
-                *text = text.replace('\0', NUL_REPLACEMENT);
-            }
-        }
+        Value::String(text) => sanitize_string(text),
         Value::Array(items) => {
             for item in items {
                 sanitize_json(item);
@@ -105,10 +107,10 @@ fn sanitize_json(value: &mut Value) {
         }
         Value::Object(map) => {
             if map.keys().any(|key| key.contains('\0')) {
-                let entries = std::mem::take(map);
-                for (key, mut value) in entries {
+                for (mut key, mut value) in std::mem::take(map) {
+                    sanitize_string(&mut key);
                     sanitize_json(&mut value);
-                    map.insert(sanitize_text(&key).into_owned(), value);
+                    map.insert(key, value);
                 }
             } else {
                 for value in map.values_mut() {
@@ -288,25 +290,18 @@ fn kind_text(meta: &SessionMeta) -> Result<String, StoreError> {
 }
 
 async fn insert_session(tx: &mut Tx, meta: &SessionMeta) -> Result<(), StoreError> {
-    let tenant = sanitize_text(&meta.tenant);
-    let owner = sanitize_text(&meta.owner);
-    let deployment = sanitize_text(&meta.deployment);
-    let environment = sanitize_text(&meta.environment);
-    let project = meta.project.as_deref().map(sanitize_text);
-    let active_run = meta.active_run.as_deref().map(sanitize_text);
-    let lease_holder = meta.lease_holder.as_deref().map(sanitize_text);
     sqlx::query(
         "insert into sessions (id, tenant, owner, kind, deployment, environment, project, active_run, lease_holder, lease_expires_at, updated_at, meta) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(&meta.id)
-    .bind(tenant.as_ref())
-    .bind(owner.as_ref())
+    .bind(sanitize_text(&meta.tenant))
+    .bind(sanitize_text(&meta.owner))
     .bind(kind_text(meta)?)
-    .bind(deployment.as_ref())
-    .bind(environment.as_ref())
-    .bind(project.as_deref())
-    .bind(active_run.as_deref())
-    .bind(lease_holder.as_deref())
+    .bind(sanitize_text(&meta.deployment))
+    .bind(sanitize_text(&meta.environment))
+    .bind(meta.project.as_deref().map(sanitize_text))
+    .bind(meta.active_run.as_deref().map(sanitize_text))
+    .bind(meta.lease_holder.as_deref().map(sanitize_text))
     .bind(meta.lease_expires_at)
     .bind(meta.updated_at)
     .bind(jsonb(meta)?)
@@ -317,14 +312,12 @@ async fn insert_session(tx: &mut Tx, meta: &SessionMeta) -> Result<(), StoreErro
 }
 
 async fn write_session(tx: &mut Tx, meta: &SessionMeta) -> Result<(), StoreError> {
-    let active_run = meta.active_run.as_deref().map(sanitize_text);
-    let lease_holder = meta.lease_holder.as_deref().map(sanitize_text);
     sqlx::query(
         "update sessions set active_run = $2, lease_holder = $3, lease_expires_at = $4, updated_at = $5, meta = $6 where id = $1",
     )
     .bind(&meta.id)
-    .bind(active_run.as_deref())
-    .bind(lease_holder.as_deref())
+    .bind(meta.active_run.as_deref().map(sanitize_text))
+    .bind(meta.lease_holder.as_deref().map(sanitize_text))
     .bind(meta.lease_expires_at)
     .bind(meta.updated_at)
     .bind(jsonb(meta)?)
@@ -836,11 +829,10 @@ impl Store for PgStore {
         example: &Value,
     ) -> Result<(), StoreError> {
         self.ready().await?;
-        let tool = sanitize_text(tool);
         sqlx::query(
             "insert into tool_shapes (tool, schema, example, seen_count) values ($1, $2, $3, 1) on conflict (tool) do update set schema = excluded.schema, example = excluded.example, seen_count = tool_shapes.seen_count + 1",
         )
-        .bind(tool.as_ref())
+        .bind(sanitize_text(tool))
         .bind(jsonb(schema)?)
         .bind(jsonb(example)?)
         .execute(&self.pool)
