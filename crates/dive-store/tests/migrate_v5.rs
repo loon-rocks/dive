@@ -1,7 +1,8 @@
 use dive_core::run::Identity;
-use dive_core::store::{Entry, EntryBody, RunStatus, SessionFilter, SessionKind, Store};
+use dive_core::store::{Entry, EntryBody, RunEnded, RunStatus, SessionFilter, SessionKind, Store};
 use dive_llm::types::ChatMessage;
 use dive_store::{marker_format, FileStore, STORE_FORMAT};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -190,6 +191,74 @@ async fn a_frozen_version_7_data_directory_opens_as_is_with_a_queued_run_and_its
             file.display()
         );
     }
+}
+
+const ANSWERED_RUN: &str = "7d2e9a40-1c5b-4f83-b6d7-0e4a8c15f962";
+
+fn run_file(root: &Path) -> PathBuf {
+    root.join("runs").join(format!("{ANSWERED_RUN}.json"))
+}
+
+#[derive(Deserialize)]
+struct RunFileBeforeAnswerJtis {
+    version: u32,
+    #[serde(flatten)]
+    run: RunBeforeAnswerJtis,
+}
+
+#[derive(Deserialize)]
+struct RunBeforeAnswerJtis {
+    id: String,
+    session: String,
+    status: RunStatus,
+    resumable: bool,
+    token: Option<String>,
+}
+
+#[tokio::test]
+async fn a_version_7_reader_from_before_answer_jtis_accepts_a_run_that_has_them() {
+    let dir = copy_fixture("v7");
+    let store = FileStore::open_as(dir.path(), &ada()).unwrap();
+    assert_eq!(marker_format(dir.path()).unwrap(), Some(7));
+    let run = store.get_run(ANSWERED_RUN).await.unwrap().unwrap();
+    assert_eq!(run.answer_jtis, ["answer-1"]);
+
+    let raw = std::fs::read_to_string(run_file(dir.path())).unwrap();
+    assert!(raw.contains("answer_jtis"));
+    let older: RunFileBeforeAnswerJtis = serde_json::from_str(&raw).unwrap();
+    assert_eq!(older.version, 5);
+    assert_eq!(older.run.id, ANSWERED_RUN);
+    assert_eq!(older.run.session, "a5e000000001");
+    assert_eq!(older.run.status, RunStatus::Queued);
+    assert!(older.run.resumable);
+    assert!(older.run.token.is_some());
+}
+
+#[tokio::test]
+async fn rewriting_a_run_keeps_fields_this_build_does_not_know_and_drops_the_ones_it_cleared() {
+    let dir = copy_fixture("v7");
+    let path = run_file(dir.path());
+    let mut file = contents(&path).remove(0);
+    file["added_later"] = json!({"by": "a newer dive"});
+    std::fs::write(&path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+
+    let store = FileStore::open_as(dir.path(), &ada()).unwrap();
+    let claimed = store.claim_queued("older", 10, &[]).await.unwrap();
+    let lease = &claimed
+        .iter()
+        .find(|claimed| claimed.run.id == ANSWERED_RUN)
+        .unwrap()
+        .lease;
+    store
+        .end_run(lease, RunEnded::completed(None))
+        .await
+        .unwrap();
+
+    let after = contents(&path).remove(0);
+    assert_eq!(after["status"], "completed");
+    assert_eq!(after["added_later"], json!({"by": "a newer dive"}));
+    assert_eq!(after["answer_jtis"], json!(["answer-1"]));
+    assert_eq!(after.get("token"), None);
 }
 
 #[tokio::test]

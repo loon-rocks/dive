@@ -439,17 +439,14 @@ async fn check_postgres(url: &str, resolver: &dyn SecretSource) -> (Option<i64>,
         Ok(schema) => schema,
         Err(error) => return (None, Some(error.0)),
     };
-    let wanted = dive_store::POSTGRES_SCHEMA;
+    let floor = dive_store::POSTGRES_SCHEMA_FLOOR;
     let refused = match schema {
         None => Some(
             "no Dive schema yet; run `dive store migrate`, or start `dive serve` against it"
                 .to_string(),
         ),
-        Some(found) if found < wanted => Some(format!(
-            "schema {found}; this build of Dive needs schema {wanted}; run `dive store migrate`"
-        )),
-        Some(found) if found > wanted => Some(format!(
-            "schema {found}; this build of Dive reads schema {wanted}"
+        Some(found) if found < floor => Some(format!(
+            "schema {found}; this build of Dive needs schema {floor} or later; run `dive store migrate`"
         )),
         Some(_) => None,
     };
@@ -467,11 +464,12 @@ fn lacking(missing: &dive_store::Missing) -> String {
     let actions: Vec<String> = missing
         .grants
         .iter()
-        .map(|(table, privilege)| match *privilege {
-            "SELECT" => format!("read {table}"),
-            "INSERT" => format!("insert into {table}"),
-            "DELETE" => format!("delete from {table}"),
-            other => format!("{} {table}", other.to_lowercase()),
+        .map(|(object, privilege)| match *privilege {
+            "SELECT" => format!("read {object}"),
+            "INSERT" => format!("insert into {object}"),
+            "DELETE" => format!("delete from {object}"),
+            "USAGE" => format!("use {object}"),
+            other => format!("{} {object}", other.to_lowercase()),
         })
         .collect();
     format!("{} can't {}", missing.role, join_or(&actions))

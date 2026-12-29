@@ -280,7 +280,12 @@ fn run_in_background(
     });
 }
 
-pub async fn resume(state: Arc<AppState>, claimed: Claimed, slot: super::limits::Slot) {
+pub async fn resume(
+    state: Arc<AppState>,
+    claimed: Claimed,
+    claimed_at: tokio::time::Instant,
+    slot: super::limits::Slot,
+) {
     let control = RunControl::new();
     let deltas = super::delta_channel();
     let run_id = claimed.run.id.clone();
@@ -288,6 +293,7 @@ pub async fn resume(state: Arc<AppState>, claimed: Claimed, slot: super::limits:
         &state.runtime,
         &state.store,
         claimed,
+        claimed_at,
         control.clone(),
         Arc::new(DeltaSink::new(deltas.clone())),
     )

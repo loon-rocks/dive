@@ -3,10 +3,10 @@ mod pg;
 
 use dive_core::run::Identity;
 use dive_core::store::{
-    EntryBody, NewSession, Page, RunStarted, RunStatus, SessionFilter, SessionKind, StartError,
-    StartRun, Store,
+    Answer, AnswerOutcome, EntryBody, NewSession, Page, Question, RunEnded, RunStarted, RunStatus,
+    SessionFilter, SessionKind, StartError, StartRun, Store,
 };
-use dive_store::{PgSettings, PgStore, POSTGRES_SCHEMA};
+use dive_store::{PgSettings, PgStore, POSTGRES_SCHEMA, POSTGRES_SCHEMA_FLOOR};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -190,7 +190,7 @@ async fn two_processes_migrating_at_once_apply_each_migration_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unmigrated_or_newer_database_is_refused_naming_the_versions() {
+async fn an_unmigrated_database_is_refused_naming_the_command() {
     let Some(settings) = pg::fresh_schema().await else {
         return;
     };
@@ -198,9 +198,10 @@ async fn an_unmigrated_or_newer_database_is_refused_naming_the_versions() {
     let err = store.check().await.unwrap_err().to_string();
     assert!(err.contains("no Dive schema"), "{err}");
     assert!(err.contains("dive store migrate"), "{err}");
+}
 
-    store.migrate().await.unwrap();
-    let admin = sqlx::PgPool::connect_with(
+async fn admin(settings: &PgSettings) -> sqlx::PgPool {
+    sqlx::PgPool::connect_with(
         settings
             .url
             .parse::<sqlx::postgres::PgConnectOptions>()
@@ -208,19 +209,83 @@ async fn an_unmigrated_or_newer_database_is_refused_naming_the_versions() {
             .options([("search_path", settings.schema.as_deref().unwrap())]),
     )
     .await
-    .unwrap();
-    sqlx::query("insert into _sqlx_migrations (version, description, success, checksum, execution_time) values (99, 'future', true, '\\x00', 0)")
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_at_the_floor_is_accepted() {
+    let Some((settings, _)) = migrated().await else {
+        return;
+    };
+    let admin = admin(&settings).await;
+    sqlx::query("delete from _sqlx_migrations where version > $1")
+        .bind(POSTGRES_SCHEMA_FLOOR)
         .execute(&admin)
         .await
         .unwrap();
-    let fresh = PgStore::open(&settings).unwrap();
-    let err = fresh
+    admin.close().await;
+    let store = PgStore::open(&settings).unwrap();
+    assert_eq!(store.check().await.unwrap(), POSTGRES_SCHEMA_FLOOR);
+    session(&store).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_a_newer_dive_migrated_opens_runs_and_migrates_unchanged() {
+    let Some((settings, _)) = migrated().await else {
+        return;
+    };
+    let admin = admin(&settings).await;
+    for statement in [
+        "alter table sessions add column added_later text",
+        "alter table runs add column added_later bigint not null default 0",
+        "create table added_later (id text primary key)",
+        "insert into _sqlx_migrations (version, description, success, checksum, execution_time) values (99, 'future', true, '\\x00', 0)",
+    ] {
+        sqlx::query(statement).execute(&admin).await.unwrap();
+    }
+    admin.close().await;
+    let store = PgStore::open(&settings).unwrap();
+    let id = session(&store).await;
+    let lease = store
+        .start_run(start("r1", &id, "older", SessionKind::Chat))
+        .await
+        .unwrap();
+    store
+        .end_run(&lease, dive_core::store::RunEnded::completed(None))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_run("r1").await.unwrap().unwrap().status,
+        RunStatus::Completed
+    );
+    assert_eq!(store.migrate().await.unwrap(), 99);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_below_the_floor_is_refused_naming_the_versions() {
+    let Some((settings, _)) = migrated().await else {
+        return;
+    };
+    let admin = admin(&settings).await;
+    sqlx::query("delete from _sqlx_migrations where version >= $1")
+        .bind(POSTGRES_SCHEMA_FLOOR)
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+    let store = PgStore::open(&settings).unwrap();
+    let err = store
         .create_session(NewSession::chat("t", "chat", &ada()))
         .await
         .unwrap_err()
         .to_string();
-    assert!(err.contains("schema 99"), "{err}");
-    assert!(err.contains(&format!("({POSTGRES_SCHEMA})")), "{err}");
+    let below = POSTGRES_SCHEMA_FLOOR - 1;
+    assert!(err.contains(&format!("schema {below} ")), "{err}");
+    assert!(
+        err.contains(&format!("needs {POSTGRES_SCHEMA_FLOOR} or later")),
+        "{err}"
+    );
+    assert!(err.contains("dive store migrate"), "{err}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -248,8 +313,10 @@ async fn missing_grants_names_each_privilege_the_role_lacks() {
         format!("grant {role} to current_user"),
         format!("grant usage on schema {schema} to {role}"),
         format!("grant all on all tables in schema {schema} to {role}"),
+        format!("grant all on all sequences in schema {schema} to {role}"),
         format!("revoke insert on {schema}.entries from {role}"),
         format!("revoke delete on {schema}.sessions from {role}"),
+        format!("revoke usage on sequence {schema}.spans_ord_seq from {role}"),
     ] {
         sqlx::query(&statement).execute(&admin).await.unwrap();
     }
@@ -268,7 +335,11 @@ async fn missing_grants_names_each_privilege_the_role_lacks() {
     assert_eq!(missing.role, role);
     assert_eq!(
         missing.grants,
-        vec![("sessions", "DELETE"), ("entries", "INSERT")]
+        vec![
+            ("sessions", "DELETE"),
+            ("entries", "INSERT"),
+            ("spans_ord_seq", "USAGE"),
+        ]
     );
 }
 
@@ -303,8 +374,37 @@ async fn a_role_with_the_documented_grants_runs_a_session_and_its_delete_takes_t
     })
     .unwrap();
     let outcome = async {
-        assert!(restricted.missing_grants().await?.grants.is_empty());
+        assert_eq!(
+            restricted.missing_grants().await?.grants,
+            vec![("spans_ord_seq", "USAGE")]
+        );
         let id = session(&restricted).await;
+        let span: dive_core::store::Span = serde_json::from_value(json!({
+            "trace_id": "t",
+            "span_id": "s1",
+            "kind": "turn",
+            "name": "chat",
+            "start_time_unix_nano": 1
+        }))
+        .unwrap();
+        let err = restricted
+            .append_spans(&id, std::slice::from_ref(&span))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("spans_ord_seq"), "{err}");
+
+        for (sequence, privileges) in dive_store::SESSION_SEQUENCE_GRANTS {
+            sqlx::query(&format!(
+                "grant {} on sequence {schema}.{sequence} to {role}",
+                privileges.join(", ")
+            ))
+            .execute(&admin)
+            .await
+            .unwrap();
+        }
+        assert!(restricted.missing_grants().await?.grants.is_empty());
+
         let mut lease = restricted
             .start_run(start("r1", &id, "laptop", SessionKind::Chat))
             .await
@@ -316,6 +416,10 @@ async fn a_role_with_the_documented_grants_runs_a_session_and_its_delete_takes_t
         .into_entry(lease.next_seq, &lease.run, 0);
         lease.next_seq += 1;
         restricted.append(&lease, &[entry]).await.unwrap();
+        restricted
+            .append_spans(&id, std::slice::from_ref(&span))
+            .await?;
+        assert_eq!(restricted.load_spans(&id).await?.len(), 1);
         restricted.renew(&lease).await.unwrap();
         restricted
             .end_run(&lease, dive_core::store::RunEnded::completed(None))
@@ -441,4 +545,150 @@ async fn a_nul_in_a_tenant_or_user_is_refused_instead_of_becoming_another_identi
     };
     let page = store.list_sessions(&replaced, Page::ALL).await.unwrap();
     assert!(page.sessions.is_empty());
+}
+
+async fn raw_pool(settings: &PgSettings) -> sqlx::PgPool {
+    sqlx::PgPool::connect_with(
+        settings
+            .url
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .unwrap()
+            .options([("search_path", settings.schema.as_deref().unwrap())]),
+    )
+    .await
+    .unwrap()
+}
+
+async fn add_unknown_fields(raw: &sqlx::PgPool, session: &str, run: &str) {
+    for (table, id) in [("sessions", session), ("runs", run)] {
+        sqlx::query(&format!(
+            "update {table} set meta = meta || $2 where id = $1"
+        ))
+        .bind(id)
+        .bind(unknown_fields())
+        .execute(raw)
+        .await
+        .unwrap();
+    }
+}
+
+fn unknown_fields() -> serde_json::Value {
+    json!({"from_newer_dive": {"nested": [1, "two"]}, "newer_null": null})
+}
+
+async fn meta_of(raw: &sqlx::PgPool, table: &str, id: &str) -> serde_json::Value {
+    sqlx::query_scalar(&format!("select meta from {table} where id = $1"))
+        .bind(id)
+        .fetch_one(raw)
+        .await
+        .unwrap()
+}
+
+async fn assert_unknown_fields_kept(raw: &sqlx::PgPool, session: &str, run: &str, after: &str) {
+    for (table, id) in [("sessions", session), ("runs", run)] {
+        let meta = meta_of(raw, table, id).await;
+        for (key, value) in unknown_fields().as_object().unwrap() {
+            assert_eq!(meta.get(key), Some(value), "{table}.{key} after {after}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fields_this_dive_does_not_know_survive_every_update() {
+    let Some((settings, store)) = migrated().await else {
+        return;
+    };
+    let raw = raw_pool(&settings).await;
+    let id = session(&store).await;
+    let mut starting = start("run-kept", &id, "pod", SessionKind::Plan);
+    starting.resumable = true;
+    let lease = store.start_run(starting).await.unwrap();
+    add_unknown_fields(&raw, &id, &lease.run).await;
+
+    store.renew(&lease).await.unwrap();
+    store.set_active_agent(&lease, "other").await.unwrap();
+    store.set_attachments(&id, &[]).await.unwrap();
+    assert_unknown_fields_kept(&raw, &id, &lease.run, "renew").await;
+
+    let question = Question {
+        path: "E1".into(),
+        prompt: "ship?".into(),
+        schema: json!({}),
+        default: None,
+    };
+    store.suspend(&lease, &question).await.unwrap();
+    assert_unknown_fields_kept(&raw, &id, &lease.run, "suspend").await;
+    let suspended = meta_of(&raw, "sessions", &id).await;
+    assert_eq!(suspended.get("lease_holder"), None);
+    assert_eq!(suspended.get("lease_expires_at"), None);
+    let columns: (Option<String>, Option<String>, Option<i64>, i64) = sqlx::query_as(
+        "select active_run, lease_holder, lease_expires_at, updated_at from sessions where id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&raw)
+    .await
+    .unwrap();
+    assert_eq!(
+        columns,
+        (
+            Some(lease.run.clone()),
+            None,
+            None,
+            suspended["updated_at"].as_i64().unwrap()
+        )
+    );
+
+    let answered = store
+        .answer(
+            &lease.run,
+            &Answer {
+                path: "E1".into(),
+                by: "ada".into(),
+                value: json!(true),
+                token: None,
+                jti: Some("jti-1".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(answered, AnswerOutcome::Queued);
+    assert_unknown_fields_kept(&raw, &id, &lease.run, "answer").await;
+    assert_eq!(meta_of(&raw, "runs", &lease.run).await.get("asking"), None);
+
+    let claimed = store.claim_queued("pod-2", 1, &[]).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_unknown_fields_kept(&raw, &id, &lease.run, "claim").await;
+
+    store.requeue(&claimed[0].lease, "drain").await.unwrap();
+    assert_unknown_fields_kept(&raw, &id, &lease.run, "requeue").await;
+
+    let claimed = store.claim_queued("pod-3", 1, &[]).await.unwrap();
+    store.request_cancel(&lease.run, "ada").await.unwrap();
+    store
+        .end_run(&claimed[0].lease, RunEnded::completed(None))
+        .await
+        .unwrap();
+    assert_unknown_fields_kept(&raw, &id, &lease.run, "end").await;
+    let run = store.get_run(&lease.run).await.unwrap().unwrap();
+    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(run.answer_jtis, vec!["jti-1".to_string()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fields_this_dive_does_not_know_survive_a_reap() {
+    let Some((settings, store)) = migrated().await else {
+        return;
+    };
+    let raw = raw_pool(&settings).await;
+    let long_ago = PgStore::open(&settings)
+        .unwrap()
+        .with_clock(Arc::new(|| 1_000_000));
+    let id = session(&long_ago).await;
+    long_ago
+        .start_run(start("run-reaped", &id, "gone", SessionKind::Plan))
+        .await
+        .unwrap();
+    add_unknown_fields(&raw, &id, "run-reaped").await;
+    assert_eq!(store.reap_expired(10).await.unwrap().len(), 1);
+    assert_unknown_fields_kept(&raw, &id, "run-reaped", "reap").await;
 }

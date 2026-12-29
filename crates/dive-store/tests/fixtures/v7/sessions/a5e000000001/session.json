@@ -1,0 +1,18 @@
+{
+  "version": 5,
+  "id": "a5e000000001",
+  "kind": "plan",
+  "title": "Approve",
+  "tenant": "acme",
+  "owner": "ada@example.com",
+  "deployment": "app",
+  "environment": "production",
+  "agent": "approve",
+  "active_agent": "approve",
+  "plan": "approve",
+  "active_run": "7d2e9a40-1c5b-4f83-b6d7-0e4a8c15f962",
+  "lease_generation": 1,
+  "message_count": 0,
+  "created_at": 1767312000000,
+  "updated_at": 1767312005000
+}
