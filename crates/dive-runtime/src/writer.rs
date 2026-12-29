@@ -544,6 +544,7 @@ pub(crate) mod tests {
         inner: MemoryStore,
         cut: AtomicBool,
         appends_left: std::sync::atomic::AtomicUsize,
+        load_failures: std::sync::atomic::AtomicUsize,
         start_delay: Mutex<Duration>,
         renew_delay: Mutex<Duration>,
         claim_delay: Mutex<Duration>,
@@ -571,11 +572,16 @@ pub(crate) mod tests {
                 inner,
                 cut: AtomicBool::new(false),
                 appends_left: std::sync::atomic::AtomicUsize::new(appends),
+                load_failures: std::sync::atomic::AtomicUsize::new(0),
                 start_delay: Mutex::new(Duration::ZERO),
                 renew_delay: Mutex::new(Duration::ZERO),
                 claim_delay: Mutex::new(Duration::ZERO),
                 renews: std::sync::atomic::AtomicUsize::new(0),
             }
+        }
+
+        pub(crate) fn fail_loads(&self, count: usize) {
+            self.load_failures.store(count, Ordering::SeqCst);
         }
 
         fn set_start_delay(&self, delay: Duration) {
@@ -720,6 +726,14 @@ pub(crate) mod tests {
             session: &str,
             after: Option<u64>,
         ) -> Result<Vec<Entry>, StoreError> {
+            let failed =
+                self.load_failures
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    });
+            if failed.is_ok() {
+                return Err(StoreError("transient read error".to_string()));
+            }
             self.inner.load_entries(session, after).await
         }
         async fn append_spans(&self, session: &str, spans: &[Span]) -> Result<(), StoreError> {

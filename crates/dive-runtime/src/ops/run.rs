@@ -516,6 +516,21 @@ pub async fn resume_plan(
             session_id: meta.session,
             execution,
         }),
+        Err((Some(writer), failure @ ResumeFailure::Store(_))) => {
+            tracing::warn!(
+                error = %failure,
+                run = %meta.id,
+                "requeueing a run after a store error while preparing to resume"
+            );
+            if let Err(error) = writer.requeue(&failure.to_string()).await {
+                tracing::warn!(
+                    error = %error,
+                    run = %meta.id,
+                    "couldn't put a run back in the queue"
+                );
+            }
+            Err(failure)
+        }
         Err((Some(writer), failure)) => {
             if let Err(error) = writer.finish(RunEnded::failed(&failure.to_string())).await {
                 tracing::warn!(error = %error, run = %meta.id, "couldn't close a run that can't resume");
@@ -527,6 +542,20 @@ pub async fn resume_plan(
 }
 
 type Unprepared = (Option<RunWriter>, ResumeFailure);
+
+fn store_error(error: &anyhow::Error) -> Option<StoreError> {
+    error.chain().find_map(|cause| {
+        if let Some(store) = cause.downcast_ref::<StoreError>() {
+            return Some(StoreError(store.0.clone()));
+        }
+        if let Some(dive_core::catalog::CatalogError::Store(message)) =
+            cause.downcast_ref::<dive_core::catalog::CatalogError>()
+        {
+            return Some(StoreError(format!("catalog: {message}")));
+        }
+        None
+    })
+}
 
 async fn prepare(
     runtime: &Arc<Runtime>,
@@ -561,7 +590,13 @@ async fn prepare(
     let identity = started.identity.clone();
     let runtime = match runtime.for_tenant(&identity.tenant, &identity.user).await {
         Ok(runtime) => runtime,
-        Err(error) => return Err((Some(writer), error.into())),
+        Err(error) => {
+            let failure = match store_error(&error) {
+                Some(store) => ResumeFailure::Store(store),
+                None => ResumeFailure::Internal(error),
+            };
+            return Err((Some(writer), failure));
+        }
     };
     if let Some(deployed) = runtime
         .plan_docs()
@@ -1174,5 +1209,397 @@ mod tests {
             true,
         );
         assert_eq!(failed.status, RunStatus::Failed);
+    }
+
+    async fn queued_stamps_run(runtime: &Runtime, store: &Arc<dyn Store>) -> (String, String) {
+        let doc = runtime
+            .plan_docs()
+            .docs
+            .into_iter()
+            .find(|doc| doc.identifier == "stamps")
+            .unwrap();
+        let run = Arc::new(Run::new(identity(), Arc::new(dive_core::NullSink)));
+        let control = RunControl::new();
+        let writer = begin(
+            store,
+            &run,
+            &doc,
+            &serde_json::json!({}),
+            Beginning {
+                title: None,
+                control: &control,
+                catalog: None,
+                resumable: true,
+                token: None,
+            },
+        )
+        .await
+        .unwrap();
+        let session_id = writer.session().to_string();
+        let run_id = run.id.to_string();
+        writer.requeue(SHUTDOWN_REASON).await.unwrap();
+        (run_id, session_id)
+    }
+
+    #[tokio::test]
+    async fn a_transient_load_entries_error_during_resume_requeues_without_burning_max_lost() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = two_step_runtime(root.path());
+        let flaky = Arc::new(crate::writer::tests::Flaky::new());
+        let store: Arc<dyn Store> = flaky.clone();
+        let (run_id, session_id) = queued_stamps_run(&runtime, &store).await;
+
+        let attempts = dive_core::store::MAX_LOST as usize + 2;
+        flaky.fail_loads(attempts);
+
+        for _ in 0..attempts {
+            let claimed_at = tokio::time::Instant::now();
+            let claimed = store
+                .claim_queued("worker-a", 10, &[])
+                .await
+                .unwrap()
+                .pop()
+                .expect("the queued run can be claimed");
+            let err = resume_plan(
+                &runtime,
+                &store,
+                claimed,
+                claimed_at,
+                RunControl::new(),
+                Arc::new(dive_core::NullSink),
+            )
+            .await
+            .err()
+            .expect("transient load_entries error fails this resume attempt");
+            assert!(
+                matches!(err, ResumeFailure::Store(_)),
+                "expected store error, got {err:?}"
+            );
+
+            let meta = store.get_run(&run_id).await.unwrap().unwrap();
+            assert_eq!(meta.status, RunStatus::Queued);
+            assert_eq!(
+                meta.lost, 0,
+                "transient store errors must not burn MAX_LOST"
+            );
+            assert_eq!(meta.ended_at, None);
+
+            let session = store.get_session(&session_id).await.unwrap().unwrap();
+            assert_eq!(session.lease_holder, None);
+        }
+
+        let entries = store.load_entries(&session_id, None).await.unwrap();
+        assert!(entries
+            .iter()
+            .all(|entry| !matches!(entry.body, EntryBody::RunEnded(_))));
+        assert!(entries
+            .iter()
+            .all(|entry| !matches!(entry.body, EntryBody::RunRequeued { lost: true, .. })));
+
+        let claimed_at = tokio::time::Instant::now();
+        let claimed = store
+            .claim_queued("worker-a", 10, &[])
+            .await
+            .unwrap()
+            .pop()
+            .expect("the run remains claimable after transient errors clear");
+        let started = resume_plan(
+            &runtime,
+            &store,
+            claimed,
+            claimed_at,
+            RunControl::new(),
+            Arc::new(dive_core::NullSink),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.execution.await, RunStatus::Completed);
+        let meta = store.get_run(&run_id).await.unwrap().unwrap();
+        assert_eq!(meta.status, RunStatus::Completed);
+        assert_eq!(meta.lost, 0);
+    }
+
+    struct FlakyCatalog {
+        inner: dive_store::MemoryCatalog,
+        fail_live: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FlakyCatalog {
+        fn failing(times: usize) -> Self {
+            Self {
+                inner: dive_store::MemoryCatalog::new(),
+                fail_live: std::sync::atomic::AtomicUsize::new(times),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl dive_core::catalog::Catalog for FlakyCatalog {
+        async fn save(
+            &self,
+            tenant: &str,
+            kind: dive_core::catalog::Kind,
+            name: &str,
+            source: &str,
+            author: &str,
+        ) -> Result<dive_core::catalog::Saved, dive_core::catalog::CatalogError> {
+            self.inner.save(tenant, kind, name, source, author).await
+        }
+
+        async fn live(
+            &self,
+            tenant: &str,
+        ) -> Result<dive_core::catalog::Live, dive_core::catalog::CatalogError> {
+            let failed = self
+                .fail_live
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                });
+            if failed.is_ok() {
+                return Err(dive_core::catalog::CatalogError::Store(
+                    "postgres: connection reset".to_string(),
+                ));
+            }
+            self.inner.live(tenant).await
+        }
+
+        async fn get(
+            &self,
+            tenant: &str,
+            kind: dive_core::catalog::Kind,
+            name: &str,
+            version: Option<u64>,
+        ) -> Result<Option<dive_core::catalog::Version>, dive_core::catalog::CatalogError> {
+            self.inner.get(tenant, kind, name, version).await
+        }
+
+        async fn versions(
+            &self,
+            tenant: &str,
+            kind: dive_core::catalog::Kind,
+            name: &str,
+        ) -> Result<Vec<dive_core::catalog::Version>, dive_core::catalog::CatalogError> {
+            self.inner.versions(tenant, kind, name).await
+        }
+
+        async fn set_live(
+            &self,
+            tenant: &str,
+            kind: dive_core::catalog::Kind,
+            name: &str,
+            version: u64,
+            by: &str,
+        ) -> Result<u64, dive_core::catalog::CatalogError> {
+            self.inner.set_live(tenant, kind, name, version, by).await
+        }
+
+        async fn remove(
+            &self,
+            tenant: &str,
+            kind: dive_core::catalog::Kind,
+            name: &str,
+            by: &str,
+        ) -> Result<Option<u64>, dive_core::catalog::CatalogError> {
+            self.inner.remove(tenant, kind, name, by).await
+        }
+
+        async fn at(
+            &self,
+            tenant: &str,
+            revision: u64,
+        ) -> Result<dive_core::catalog::Live, dive_core::catalog::CatalogError> {
+            self.inner.at(tenant, revision).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transient_catalog_store_error_in_for_tenant_requeues_without_burning_max_lost() {
+        let root = tempfile::tempdir().unwrap();
+        let plans = root.path().join("plans");
+        std::fs::create_dir_all(&plans).unwrap();
+        std::fs::write(
+            plans.join("stamps.yaml"),
+            "version: 2\nidentifier: stamps\nname: Stamps\ndescription: Pure reshape.\nsteps:\n- id: a\n  tool_name: builtin__reshape\n  input:\n    shape: {ok: true}\nfinish:\n  output:\n    done: '{{a}}'\n",
+        )
+        .unwrap();
+        let mut config = dive_config::Config::default();
+        config.plans.paths = vec![plans];
+        let options = crate::runtime::RuntimeOptions {
+            mode: crate::runtime::Mode::Serve,
+            storage_backend: Some("memory".to_string()),
+            ..Default::default()
+        };
+        let runtime = Arc::new(
+            Runtime::with_packs(config, crate::packs::InstalledPacks::default(), options)
+                .unwrap()
+                .on_workspace(&crate::runtime::Workspace::new(root.path()))
+                .with_catalog(Arc::new(FlakyCatalog::failing(2))),
+        );
+        let store: Arc<dyn Store> = Arc::new(dive_store::MemoryStore::new());
+        let (run_id, session_id) = queued_stamps_run(&runtime, &store).await;
+
+        for _ in 0..2 {
+            let claimed_at = tokio::time::Instant::now();
+            let claimed = store
+                .claim_queued("worker-a", 10, &[])
+                .await
+                .unwrap()
+                .pop()
+                .expect("the queued run can be claimed");
+            let err = resume_plan(
+                &runtime,
+                &store,
+                claimed,
+                claimed_at,
+                RunControl::new(),
+                Arc::new(dive_core::NullSink),
+            )
+            .await
+            .err()
+            .expect("transient catalog error fails this resume attempt");
+            assert!(
+                matches!(err, ResumeFailure::Store(_)),
+                "expected store error, got {err:?}"
+            );
+            let meta = store.get_run(&run_id).await.unwrap().unwrap();
+            assert_eq!(meta.status, RunStatus::Queued);
+            assert_eq!(meta.lost, 0);
+            let session = store.get_session(&session_id).await.unwrap().unwrap();
+            assert_eq!(session.lease_holder, None);
+        }
+
+        let claimed_at = tokio::time::Instant::now();
+        let claimed = store
+            .claim_queued("worker-a", 10, &[])
+            .await
+            .unwrap()
+            .pop()
+            .expect("the run can be claimed once the catalog recovers");
+        let started = resume_plan(
+            &runtime,
+            &store,
+            claimed,
+            claimed_at,
+            RunControl::new(),
+            Arc::new(dive_core::NullSink),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.execution.await, RunStatus::Completed);
+        let meta = store.get_run(&run_id).await.unwrap().unwrap();
+        assert_eq!(meta.status, RunStatus::Completed);
+        assert_eq!(meta.lost, 0);
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_plan_snapshot_during_resume_fails_the_run() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = two_step_runtime(root.path());
+        let store: Arc<dyn Store> = Arc::new(dive_store::MemoryStore::new());
+        let session = store
+            .create_session(NewSession::plan("Broken", "stamps", &identity()))
+            .await
+            .unwrap();
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let lease = store
+            .start_run(StartRun {
+                run_id: run_id.clone(),
+                session: session.id.clone(),
+                kind: SessionKind::Plan,
+                holder: "worker-a".to_string(),
+                token_expires_at: None,
+                started: RunStarted {
+                    input: serde_json::json!({}),
+                    identity: identity(),
+                    trace_id: None,
+                    plan: Some(serde_json::json!({"not": "a plan"})),
+                    synthetic: false,
+                    catalog: None,
+                },
+                resumable: true,
+                token: None,
+            })
+            .await
+            .unwrap();
+        store.requeue(&lease, SHUTDOWN_REASON).await.unwrap();
+        let claimed_at = tokio::time::Instant::now();
+        let claimed = store
+            .claim_queued("worker-b", 10, &[])
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+
+        let err = resume_plan(
+            &runtime,
+            &store,
+            claimed,
+            claimed_at,
+            RunControl::new(),
+            Arc::new(dive_core::NullSink),
+        )
+        .await
+        .err()
+        .expect("corrupt snapshot fails resume");
+        assert!(
+            matches!(err, ResumeFailure::Snapshot(_)),
+            "expected Snapshot failure, got {err:?}"
+        );
+
+        let meta = store.get_run(&run_id).await.unwrap().unwrap();
+        assert_eq!(meta.status, RunStatus::Failed);
+        assert!(meta.ended_at.is_some());
+        let entries = store.load_entries(&session.id, None).await.unwrap();
+        assert!(entries.iter().any(|entry| matches!(
+            entry.body,
+            EntryBody::RunEnded(RunEnded {
+                status: RunStatus::Failed,
+                ..
+            })
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_missing_run_started_entry_during_resume_fails_the_run() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = two_step_runtime(root.path());
+        let store: Arc<dyn Store> = Arc::new(dive_store::MemoryStore::new());
+        let (run_id, session_id) = queued_stamps_run(&runtime, &store).await;
+        let claimed_at = tokio::time::Instant::now();
+        let mut claimed = store
+            .claim_queued("worker-b", 10, &[])
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        claimed.run.first_seq = 2;
+
+        let err = resume_plan(
+            &runtime,
+            &store,
+            claimed,
+            claimed_at,
+            RunControl::new(),
+            Arc::new(dive_core::NullSink),
+        )
+        .await
+        .err()
+        .expect("missing run_started fails resume");
+        assert!(
+            matches!(err, ResumeFailure::NoStart(_)),
+            "expected NoStart failure, got {err:?}"
+        );
+
+        let meta = store.get_run(&run_id).await.unwrap().unwrap();
+        assert_eq!(meta.status, RunStatus::Failed);
+        assert!(meta.ended_at.is_some());
+        let entries = store.load_entries(&session_id, None).await.unwrap();
+        assert!(entries.iter().any(|entry| matches!(
+            entry.body,
+            EntryBody::RunEnded(RunEnded {
+                status: RunStatus::Failed,
+                ..
+            })
+        )));
     }
 }
