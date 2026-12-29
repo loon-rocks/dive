@@ -3,8 +3,8 @@ mod pg;
 
 use dive_core::run::Identity;
 use dive_core::store::{
-    Answer, AnswerOutcome, EntryBody, NewSession, Question, RunEnded, RunStarted, RunStatus,
-    SessionKind, StartError, StartRun, Store,
+    Answer, AnswerOutcome, EntryBody, NewSession, Page, Question, RunEnded, RunStarted, RunStatus,
+    SessionFilter, SessionKind, StartError, StartRun, Store,
 };
 use dive_store::{PgSettings, PgStore, POSTGRES_SCHEMA, POSTGRES_SCHEMA_FLOOR};
 use serde_json::json;
@@ -456,6 +456,95 @@ async fn a_role_with_the_documented_grants_runs_a_session_and_its_delete_takes_t
         left,
         vec![("sessions", 0), ("runs", 0), ("entries", 0), ("spans", 0)]
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn postgres_replaces_nul_characters_across_text_and_jsonb_columns() {
+    let Some((_, store)) = migrated().await else {
+        return;
+    };
+    let created = store
+        .create_session(
+            NewSession::chat("title\0nul", "chat", &ada()).in_project(Some("/work/\0dir")),
+        )
+        .await
+        .unwrap();
+    let meta = store.get_session(&created.id).await.unwrap().unwrap();
+    assert_eq!(meta.title, "title\u{FFFD}nul");
+    assert_eq!(meta.project.as_deref(), Some("/work/\u{FFFD}dir"));
+
+    let mut run_start = start("run-pg-nul", &created.id, "pod", SessionKind::Chat);
+    run_start.started.trace_id = Some("trace\0id".into());
+    run_start.started.input = json!({"k\0": "v\0", "literal": "\\u0000"});
+    let lease = store.start_run(run_start).await.unwrap();
+    let run = store.get_run("run-pg-nul").await.unwrap().unwrap();
+    assert_eq!(run.trace_id.as_deref(), Some("trace\u{FFFD}id"));
+
+    store
+        .end_run(&lease, dive_core::store::RunEnded::failed("err\0msg"))
+        .await
+        .unwrap();
+    let entries = store.load_entries(&created.id, None).await.unwrap();
+    match &entries[0].body {
+        EntryBody::RunStarted(started) => {
+            assert_eq!(
+                started.input,
+                json!({"k\u{FFFD}": "v\u{FFFD}", "literal": "\\u0000"})
+            );
+        }
+        other => panic!("unexpected entry body: {other:?}"),
+    }
+    match &entries[1].body {
+        EntryBody::RunEnded(ended) => {
+            assert_eq!(ended.error.as_deref(), Some("err\u{FFFD}msg"));
+        }
+        other => panic!("unexpected entry body: {other:?}"),
+    }
+
+    store
+        .record_tool_shape(
+            "tool\0name",
+            &json!({"type": "object", "k\0s": "v\0s"}),
+            &json!({"out": "a\0\0b"}),
+        )
+        .await
+        .unwrap();
+    let shapes = store.tool_shapes().await.unwrap();
+    assert_eq!(shapes.len(), 1);
+    assert_eq!(shapes[0].tool, "tool\u{FFFD}name");
+    assert_eq!(
+        shapes[0].schema,
+        json!({"type": "object", "k\u{FFFD}s": "v\u{FFFD}s"})
+    );
+    assert_eq!(shapes[0].example, json!({"out": "a\u{FFFD}\u{FFFD}b"}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nul_in_a_tenant_or_user_is_refused_instead_of_becoming_another_identity() {
+    let Some((_, store)) = migrated().await else {
+        return;
+    };
+    for identity in [
+        Identity {
+            tenant: "acme\0".into(),
+            ..ada()
+        },
+        Identity {
+            user: "ada\0".into(),
+            ..ada()
+        },
+    ] {
+        let created = store
+            .create_session(NewSession::chat("t", "chat", &identity))
+            .await;
+        assert!(created.is_err(), "{identity:?}");
+    }
+    let replaced = SessionFilter {
+        tenant: Some("acme\u{FFFD}".into()),
+        ..SessionFilter::default()
+    };
+    let page = store.list_sessions(&replaced, Page::ALL).await.unwrap();
+    assert!(page.sessions.is_empty());
 }
 
 async fn raw_pool(settings: &PgSettings) -> sqlx::PgPool {

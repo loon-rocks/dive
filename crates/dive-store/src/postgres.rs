@@ -12,6 +12,7 @@ use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, QueryBuilder, Row, Transaction};
+use std::borrow::Cow;
 use std::ops::{Deref, DerefMut};
 use std::str::FromStr;
 use std::sync::LazyLock;
@@ -91,6 +92,53 @@ fn db(error: sqlx::Error) -> StoreError {
 
 fn json(error: serde_json::Error) -> StoreError {
     StoreError(format!("postgres row: {error}"))
+}
+
+const NUL_REPLACEMENT: &str = "\u{FFFD}";
+
+fn sanitize_text(text: &str) -> Cow<'_, str> {
+    if text.contains('\0') {
+        Cow::Owned(text.replace('\0', NUL_REPLACEMENT))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn sanitize_string(text: &mut String) {
+    if text.contains('\0') {
+        *text = text.replace('\0', NUL_REPLACEMENT);
+    }
+}
+
+fn sanitize_json(value: &mut Value) {
+    match value {
+        Value::String(text) => sanitize_string(text),
+        Value::Array(items) => {
+            for item in items {
+                sanitize_json(item);
+            }
+        }
+        Value::Object(map) => {
+            if map.keys().any(|key| key.contains('\0')) {
+                for (mut key, mut value) in std::mem::take(map) {
+                    sanitize_string(&mut key);
+                    sanitize_json(&mut value);
+                    map.insert(key, value);
+                }
+            } else {
+                for value in map.values_mut() {
+                    sanitize_json(value);
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn jsonb<T: Serialize>(value: &T) -> Result<Value, StoreError> {
+    let mut value = serde_json::to_value(value).map_err(json)?;
+    sanitize_json(&mut value);
+    Ok(value)
 }
 
 fn no_session(id: &str) -> StoreError {
@@ -241,7 +289,7 @@ impl Changes {
 }
 
 fn fields<T: Serialize>(value: &T) -> Result<Map<String, Value>, StoreError> {
-    match serde_json::to_value(value).map_err(json)? {
+    match jsonb(value)? {
         Value::Object(fields) => Ok(fields),
         other => Err(StoreError(format!(
             "postgres row: expected an object, got {other}"
@@ -342,14 +390,14 @@ async fn insert_session(tx: &mut Tx, meta: &SessionMeta) -> Result<(), StoreErro
     .bind(&meta.tenant)
     .bind(&meta.owner)
     .bind(kind_text(meta)?)
-    .bind(&meta.deployment)
-    .bind(&meta.environment)
-    .bind(&meta.project)
-    .bind(&meta.active_run)
-    .bind(&meta.lease_holder)
+    .bind(sanitize_text(&meta.deployment))
+    .bind(sanitize_text(&meta.environment))
+    .bind(meta.project.as_deref().map(sanitize_text))
+    .bind(meta.active_run.as_deref().map(sanitize_text))
+    .bind(meta.lease_holder.as_deref().map(sanitize_text))
     .bind(meta.lease_expires_at)
     .bind(meta.updated_at)
-    .bind(serde_json::to_value(meta).map_err(json)?)
+    .bind(jsonb(meta)?)
     .execute(&mut **tx)
     .await
     .map_err(db)?;
@@ -416,7 +464,7 @@ async fn insert_entries(tx: &mut Tx, session: &str, entries: &[Entry]) -> Result
                 entry.seq as i64,
                 entry.run_id.clone(),
                 messages_in(std::iter::once(entry)) == 1,
-                serde_json::to_value(entry).map_err(json)?,
+                jsonb(entry)?,
             ))
         })
         .collect::<Result<Vec<_>, StoreError>>()?;
@@ -637,7 +685,7 @@ impl Store for PgStore {
         )
         .bind(&started.run.id)
         .bind(&started.run.session)
-        .bind(serde_json::to_value(&started.run).map_err(json)?)
+        .bind(jsonb(&started.run)?)
         .execute(&mut *tx)
         .await
         .map_err(db)?;
@@ -871,10 +919,7 @@ impl Store for PgStore {
             .await?
             .ok_or_else(|| no_session(session))?;
         if !spans.is_empty() {
-            let rows = spans
-                .iter()
-                .map(|span| serde_json::to_value(span).map_err(json))
-                .collect::<Result<Vec<_>, _>>()?;
+            let rows = spans.iter().map(jsonb).collect::<Result<Vec<_>, _>>()?;
             let mut insert = QueryBuilder::<Postgres>::new("insert into spans (session_id, span) ");
             insert.push_values(rows, |mut row, span| {
                 row.push_bind(session).push_bind(span);
@@ -907,9 +952,9 @@ impl Store for PgStore {
         sqlx::query(
             "insert into tool_shapes (tool, schema, example, seen_count) values ($1, $2, $3, 1) on conflict (tool) do update set schema = excluded.schema, example = excluded.example, seen_count = tool_shapes.seen_count + 1",
         )
-        .bind(tool)
-        .bind(schema)
-        .bind(example)
+        .bind(sanitize_text(tool))
+        .bind(jsonb(schema)?)
+        .bind(jsonb(example)?)
         .execute(&self.pool)
         .await
         .map_err(db)?;
@@ -932,5 +977,49 @@ impl Store for PgStore {
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{jsonb, sanitize_text};
+    use serde_json::json;
+
+    #[test]
+    fn sanitize_text_replaces_nul_with_replacement_char() {
+        assert_eq!(sanitize_text("plain").as_ref(), "plain");
+        assert_eq!(
+            sanitize_text("a\0b\0\0c").as_ref(),
+            "a\u{FFFD}b\u{FFFD}\u{FFFD}c"
+        );
+        assert_eq!(sanitize_text("\\u0000").as_ref(), "\\u0000");
+    }
+
+    #[test]
+    fn jsonb_replaces_nul_in_nested_strings_arrays_and_object_keys() {
+        let input = json!({
+            "plain": "ok",
+            "literal_escape": "\\u0000",
+            "num": 42,
+            "flag": true,
+            "empty": null,
+            "bad\0key": {
+                "nested": ["a\0b", {"inner\0": "x\0\0y"}]
+            }
+        });
+        let sanitized = jsonb(&input).unwrap();
+        assert_eq!(
+            sanitized,
+            json!({
+                "plain": "ok",
+                "literal_escape": "\\u0000",
+                "num": 42,
+                "flag": true,
+                "empty": null,
+                "bad\u{FFFD}key": {
+                    "nested": ["a\u{FFFD}b", {"inner\u{FFFD}": "x\u{FFFD}\u{FFFD}y"}]
+                }
+            })
+        );
     }
 }

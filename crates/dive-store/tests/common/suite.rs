@@ -956,3 +956,181 @@ pub async fn entries_keep_every_kind_their_stamps_and_their_envelope(h: &Handles
     assert_eq!(loaded[4].parent, Some(4), "{}", h.name);
     assert!(loaded.iter().all(|entry| entry.run_id == "run-a"));
 }
+
+pub async fn a_nul_character_in_stored_values_does_not_fail_writes(h: &Handles) {
+    let expected = |text: &str| {
+        if h.name == "postgres" {
+            text.replace('\0', "\u{FFFD}")
+        } else {
+            text.to_string()
+        }
+    };
+
+    let created = h
+        .one
+        .create_session(NewSession::plan("title\0nul", "digest", &ada()))
+        .await
+        .unwrap();
+    let id = created.id;
+    let attachment = dive_core::store::Attachment::new("network").with("key\0a", "val\0b");
+    h.one
+        .set_attachments(&id, std::slice::from_ref(&attachment))
+        .await
+        .unwrap();
+    let meta = h.two.get_session(&id).await.unwrap().unwrap();
+    assert_eq!(meta.title, expected("title\0nul"), "{}", h.name);
+    assert_eq!(
+        meta.attachments[0].field(&expected("key\0a")),
+        Some(expected("val\0b").as_str()),
+        "{}",
+        h.name
+    );
+
+    let mut run_start = resumable("run-nul", &id, "one");
+    run_start.started.input = json!({"cmd": "printf 'a\\0b'", "k\0in": "v\0in"});
+    let mut lease = h.one.start_run(run_start).await.unwrap();
+
+    let tool_output = NewEntry::message(
+        "user",
+        ChatMessage::ToolResult {
+            tool_call_id: "call-1".into(),
+            content: json!({
+                "stdout": "before\0after",
+                "bad\0key": ["one\0two", "\\u0000"],
+            }),
+            is_error: false,
+        },
+    )
+    .into_entry(lease.next_seq, &lease.run, 1);
+    lease.next_seq += 1;
+    let user_msg = said(&mut lease, "hello\0world");
+    h.one
+        .append(&lease, &[tool_output, user_msg])
+        .await
+        .unwrap();
+
+    let ask = Question {
+        path: "step:approve".to_string(),
+        prompt: "ship\0it?".to_string(),
+        schema: json!({"type": "object", "title": "ask\0schema"}),
+        default: Some(json!({"note": "def\0ault"})),
+    };
+    h.one.suspend(&lease, &ask).await.unwrap();
+    let run = h.two.get_run("run-nul").await.unwrap().unwrap();
+    let asking = run.asking.unwrap();
+    assert_eq!(asking.prompt, expected("ship\0it?"), "{}", h.name);
+    assert_eq!(
+        asking.schema,
+        json!({"type": "object", "title": expected("ask\0schema")}),
+        "{}",
+        h.name
+    );
+    assert_eq!(
+        asking.default,
+        Some(json!({"note": expected("def\0ault")})),
+        "{}",
+        h.name
+    );
+
+    let reply = Answer {
+        value: json!({"reply": "yes\0please"}),
+        ..answer("step:approve", Some("fresh"))
+    };
+    assert_eq!(
+        h.one.answer("run-nul", &reply).await.unwrap(),
+        AnswerOutcome::Queued,
+        "{}",
+        h.name
+    );
+    let claim = h.two.claim_queued("two", 5, &[]).await.unwrap().remove(0);
+    h.two
+        .end_run(
+            &claim.lease,
+            RunEnded::completed(Some(json!({"out": "done\0ok"}))),
+        )
+        .await
+        .unwrap();
+
+    let loaded = h.two.load_entries(&id, None).await.unwrap();
+    match &loaded[1].body {
+        EntryBody::Message {
+            message: ChatMessage::ToolResult { content, .. },
+        } => {
+            assert_eq!(
+                content,
+                &json!({
+                    "stdout": expected("before\0after"),
+                    expected("bad\0key"): [expected("one\0two"), "\\u0000"],
+                }),
+                "{}",
+                h.name
+            );
+        }
+        other => panic!("{}: unexpected entry body {other:?}", h.name),
+    }
+    match &loaded[2].body {
+        EntryBody::Message {
+            message: ChatMessage::User { content, .. },
+        } => assert_eq!(content, &expected("hello\0world"), "{}", h.name),
+        other => panic!("{}: unexpected entry body {other:?}", h.name),
+    }
+
+    let span: Span = serde_json::from_value(json!({
+        "trace_id": "t",
+        "span_id": "s-nul",
+        "kind": "tool",
+        "name": "exec\0tool",
+        "start_time_unix_nano": 1,
+        "attributes": {"attr\0k": "attr\0v"},
+        "output": {"stdout": "span\0out"}
+    }))
+    .unwrap();
+    h.one
+        .append_spans(&id, std::slice::from_ref(&span))
+        .await
+        .unwrap();
+    let spans = h.two.load_spans(&id).await.unwrap();
+    assert_eq!(spans.len(), 1, "{}", h.name);
+    assert_eq!(spans[0].name, expected("exec\0tool"), "{}", h.name);
+    assert_eq!(
+        spans[0].attribute(&expected("attr\0k")),
+        Some(&json!(expected("attr\0v"))),
+        "{}",
+        h.name
+    );
+    assert_eq!(
+        spans[0].output,
+        Some(json!({"stdout": expected("span\0out")})),
+        "{}",
+        h.name
+    );
+
+    h.one
+        .record_tool_shape(
+            "exec__run",
+            &json!({"type": "object", "title": "shape\0schema"}),
+            &json!({"stdout": "shape\0example", "ex\0k": "ex\0v"}),
+        )
+        .await
+        .unwrap();
+    let shapes = h.two.tool_shapes().await.unwrap();
+    let shape = shapes
+        .iter()
+        .find(|shape| shape.tool == "exec__run")
+        .unwrap();
+    assert_eq!(
+        shape.schema,
+        json!({"type": "object", "title": expected("shape\0schema")}),
+        "{}",
+        h.name
+    );
+    assert_eq!(
+        shape.example,
+        json!({
+            "stdout": expected("shape\0example"),
+            expected("ex\0k"): expected("ex\0v"),
+        }),
+        "{}",
+        h.name
+    );
+}
