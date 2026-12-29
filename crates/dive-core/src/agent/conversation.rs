@@ -1128,6 +1128,7 @@ mod tests {
             packs: Default::default(),
             origin: Default::default(),
             files: None,
+            replayed_tool_calls: Arc::default(),
         });
         let conversation = Conversation {
             agents,

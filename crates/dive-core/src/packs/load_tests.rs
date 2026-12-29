@@ -366,6 +366,7 @@ fn pipeline_over(
             packs: Arc::new(set),
             origin: Default::default(),
             files: None,
+            replayed_tool_calls: Arc::default(),
         },
         provider,
     )
