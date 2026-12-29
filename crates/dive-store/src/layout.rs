@@ -6,6 +6,7 @@ use dive_core::store::{
 };
 use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -36,6 +37,8 @@ pub struct RunFile {
     pub version: u32,
     #[serde(flatten)]
     pub run: RunMeta,
+    #[serde(flatten)]
+    pub unknown: Map<String, Value>,
 }
 
 #[derive(Clone)]
@@ -228,9 +231,14 @@ pub fn write_session(dir: &Path, meta: &SessionMeta) -> Result<(), StoreError> {
 }
 
 pub fn run_bytes(run: &RunMeta) -> Result<Vec<u8>, StoreError> {
+    run_bytes_with(run, Map::new())
+}
+
+fn run_bytes_with(run: &RunMeta, unknown: Map<String, Value>) -> Result<Vec<u8>, StoreError> {
     let file = RunFile {
         version: SESSION_FILE_VERSION,
         run: run.clone(),
+        unknown,
     };
     serde_json::to_vec_pretty(&file).map_err(|e| StoreError(format!("serializing run: {e}")))
 }
@@ -259,18 +267,27 @@ impl Layout {
     }
 
     pub fn read_run(&self, id: &str) -> Result<Option<RunMeta>, StoreError> {
+        Ok(self.read_run_file(id)?.map(|file| file.run))
+    }
+
+    fn read_run_file(&self, id: &str) -> Result<Option<RunFile>, StoreError> {
         let path = self.run_path(id);
         let raw = match std::fs::read_to_string(&path) {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(failed("reading", &path, e)),
         };
-        let file: RunFile = serde_json::from_str(&raw).map_err(|e| failed("corrupt", &path, e))?;
-        Ok(Some(file.run))
+        serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|e| failed("corrupt", &path, e))
     }
 
     fn write_run(&self, run: &RunMeta) -> Result<(), StoreError> {
-        write_atomic(&self.run_path(&run.id), &run_bytes(run)?)
+        let unknown = self
+            .read_run_file(&run.id)?
+            .map(|file| file.unknown)
+            .unwrap_or_default();
+        write_atomic(&self.run_path(&run.id), &run_bytes_with(run, unknown)?)
     }
 
     fn locked(&self, id: &str) -> Result<(SessionLock, PathBuf, SessionMeta), StoreError> {

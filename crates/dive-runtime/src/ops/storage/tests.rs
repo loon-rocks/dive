@@ -409,15 +409,16 @@ fn missing_grants_read_as_what_the_role_cannot_do() {
             ("sessions", "DELETE"),
             ("runs", "UPDATE"),
             ("entries", "SELECT"),
+            ("spans_ord_seq", "USAGE"),
         ],
     };
     assert_eq!(
         lacking(&missing),
-        "dive_desktop can't delete from sessions, update runs or read entries"
+        "dive_desktop can't delete from sessions, update runs, read entries or use spans_ord_seq"
     );
 }
 
-async fn probe_schema(migrate: bool) -> Option<PostgresProbe> {
+async fn probe_schema(migrate: bool, newer: Option<i64>) -> Option<PostgresProbe> {
     let Ok(url) = std::env::var("DIVE_TEST_POSTGRES_URL") else {
         return None;
     };
@@ -436,6 +437,15 @@ async fn probe_schema(migrate: bool) -> Option<PostgresProbe> {
         .unwrap();
         store.migrate().await.unwrap();
     }
+    if let Some(version) = newer {
+        let admin = sqlx::PgPool::connect(&url).await.unwrap();
+        sqlx::query(&format!("insert into {schema}._sqlx_migrations (version, description, success, checksum, execution_time) values ($1, 'future', true, '\\x00', 0)"))
+            .bind(version)
+            .execute(&admin)
+            .await
+            .unwrap();
+        admin.close().await;
+    }
     let separator = if url.contains('?') { '&' } else { '?' };
     let scoped = format!("{url}{separator}options=-c%20search_path%3D{schema}");
     Some(probe_postgres_with(&scoped, &MemorySecrets::store()).await)
@@ -443,7 +453,7 @@ async fn probe_schema(migrate: bool) -> Option<PostgresProbe> {
 
 #[tokio::test]
 async fn a_postgres_probe_passes_a_migrated_database_and_names_its_schema() {
-    let Some(probe) = probe_schema(true).await else {
+    let Some(probe) = probe_schema(true, None).await else {
         return;
     };
     assert!(probe.ok, "{probe:?}");
@@ -451,8 +461,17 @@ async fn a_postgres_probe_passes_a_migrated_database_and_names_its_schema() {
 }
 
 #[tokio::test]
+async fn a_postgres_probe_passes_a_database_a_newer_dive_migrated() {
+    let Some(probe) = probe_schema(true, Some(99)).await else {
+        return;
+    };
+    assert!(probe.ok, "{probe:?}");
+    assert_eq!(probe.schema, Some(99));
+}
+
+#[tokio::test]
 async fn a_postgres_probe_refuses_a_database_with_no_dive_schema() {
-    let Some(probe) = probe_schema(false).await else {
+    let Some(probe) = probe_schema(false, None).await else {
         return;
     };
     assert!(!probe.ok);

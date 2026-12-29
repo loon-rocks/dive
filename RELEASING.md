@@ -199,6 +199,27 @@ previous release's image, which refuses a newer file version by name;
 prepare moves the image pin and migrates `.dive/config.toml` when the
 release ships.
 
+### Postgres migrations
+
+The Postgres schema is versioned by its migrations
+(`crates/dive-store/migrations/`), not by a file version. Releases up to 12
+months old share a database with newer ones, so migrations expand, then
+contract (`docs/serve/postgres.mdx` is the user-facing contract):
+
+- **Expand.** Add tables, indexes, and columns that are nullable or have a
+  default. Raise `POSTGRES_SCHEMA` (`crates/dive-store/src/postgres.rs`) to
+  the new migration's number.
+- **Raise the floor only when the code needs it.** `POSTGRES_SCHEMA_FLOOR` is
+  the oldest schema this build works with; any schema at or above it is
+  accepted. Raise it when a query depends on something a later migration
+  added.
+- **Contract after 12 months.** Drop, rename or tighten something only when
+  the last release that depends on it is more than 12 months old. Older
+  builds accept any newer schema, so nothing but this rule stops them from
+  running against a database they can't use.
+- **Never edit a migration that has shipped.** Every build verifies the
+  checksums of the migrations it knows.
+
 ## Commit convention
 
 Conventional commits (`feat:`, `fix:`, `docs:`, `chore:`, `ci:`, `refactor:`,

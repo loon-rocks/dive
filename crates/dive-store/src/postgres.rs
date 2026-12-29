@@ -5,16 +5,27 @@ use dive_core::store::{
     SessionFilter, SessionKind, SessionMeta, SessionOrigin, SessionPage, Span, StartError,
     StartRun, Store, StoreError, ToolShape,
 };
-use serde_json::Value;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::{Map, Value};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, QueryBuilder, Row, Transaction};
+use std::ops::{Deref, DerefMut};
 use std::str::FromStr;
+use std::sync::LazyLock;
 use tokio::sync::OnceCell;
 
-static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| {
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.set_ignore_missing(true);
+    migrator
+});
 
 pub const POSTGRES_SCHEMA: i64 = 3;
+
+pub const POSTGRES_SCHEMA_FLOOR: i64 = 3;
 
 type Tx = Transaction<'static, Postgres>;
 
@@ -25,6 +36,8 @@ pub const SESSION_GRANTS: [(&str, &[&str]); 5] = [
     ("spans", &["SELECT", "INSERT"]),
     ("tool_shapes", &["SELECT", "INSERT", "UPDATE"]),
 ];
+
+pub const SESSION_SEQUENCE_GRANTS: [(&str, &[&str]); 1] = [("spans_ord_seq", &["USAGE"])];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Missing {
@@ -109,7 +122,7 @@ impl PgStore {
         self
     }
 
-    pub async fn migrate(&self) -> Result<(), StoreError> {
+    pub async fn migrate(&self) -> Result<i64, StoreError> {
         MIGRATOR
             .run(&self.pool)
             .await
@@ -135,42 +148,56 @@ impl PgStore {
             .fetch_one(&self.pool)
             .await
             .map_err(db)?;
-        let mut grants = Vec::new();
-        for (table, privileges) in SESSION_GRANTS {
-            for privilege in privileges {
-                let granted: bool = sqlx::query_scalar("select has_table_privilege($1, $2)")
-                    .bind(table)
-                    .bind(*privilege)
+        let mut grants = self
+            .missing_privileges("select has_table_privilege($1, $2)", &SESSION_GRANTS)
+            .await?;
+        grants.extend(
+            self.missing_privileges(
+                "select has_sequence_privilege($1, $2)",
+                &SESSION_SEQUENCE_GRANTS,
+            )
+            .await?,
+        );
+        Ok(Missing { role, grants })
+    }
+
+    async fn missing_privileges(
+        &self,
+        check_sql: &str,
+        required: &[(&'static str, &[&'static str])],
+    ) -> Result<Vec<(&'static str, &'static str)>, StoreError> {
+        let mut missing = Vec::new();
+        for &(object, privileges) in required {
+            for &privilege in privileges {
+                let granted: bool = sqlx::query_scalar(check_sql)
+                    .bind(object)
+                    .bind(privilege)
                     .fetch_one(&self.pool)
                     .await
                     .map_err(db)?;
                 if !granted {
-                    grants.push((table, *privilege));
+                    missing.push((object, privilege));
                 }
             }
         }
-        Ok(Missing { role, grants })
+        Ok(missing)
     }
 
-    pub async fn check(&self) -> Result<(), StoreError> {
-        let found = self.schema().await?;
-        match found {
-            Some(POSTGRES_SCHEMA) => Ok(()),
+    pub async fn check(&self) -> Result<i64, StoreError> {
+        match self.schema().await? {
+            Some(found) if found >= POSTGRES_SCHEMA_FLOOR => Ok(found),
             None => Err(StoreError(format!(
                 "the postgres database has no Dive schema; run `dive store migrate` or start `dive serve`, which migrate to schema {POSTGRES_SCHEMA}"
             ))),
-            Some(found) if found < POSTGRES_SCHEMA => Err(StoreError(format!(
-                "the postgres database is at Dive schema {found} and this Dive needs {POSTGRES_SCHEMA}; run `dive store migrate`"
-            ))),
             Some(found) => Err(StoreError(format!(
-                "the postgres database is at Dive schema {found}, newer than this Dive reads ({POSTGRES_SCHEMA}); upgrade Dive"
+                "the postgres database is at Dive schema {found} and this Dive needs {POSTGRES_SCHEMA_FLOOR} or later; run `dive store migrate`"
             ))),
         }
     }
 
     async fn ready(&self) -> Result<(), StoreError> {
         self.checked
-            .get_or_init(|| async { self.check().await.map_err(|e| e.0) })
+            .get_or_init(|| async { self.check().await.map(drop).map_err(|e| e.0) })
             .await
             .clone()
             .map_err(StoreError)
@@ -192,7 +219,75 @@ impl PgStore {
     }
 }
 
-async fn session_for(tx: &mut Tx, id: &str, lock: &str) -> Result<Option<SessionMeta>, StoreError> {
+struct Stored<T> {
+    value: T,
+    read: Map<String, Value>,
+}
+
+#[derive(Debug, PartialEq)]
+struct Changes {
+    set: Map<String, Value>,
+    unset: Vec<String>,
+}
+
+impl Changes {
+    fn touches(&self, key: &str) -> bool {
+        self.set.contains_key(key) || self.unset.iter().any(|unset| unset == key)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.set.is_empty() && self.unset.is_empty()
+    }
+}
+
+fn fields<T: Serialize>(value: &T) -> Result<Map<String, Value>, StoreError> {
+    match serde_json::to_value(value).map_err(json)? {
+        Value::Object(fields) => Ok(fields),
+        other => Err(StoreError(format!(
+            "postgres row: expected an object, got {other}"
+        ))),
+    }
+}
+
+impl<T: Serialize + DeserializeOwned> Stored<T> {
+    fn read(row: Value) -> Result<Self, StoreError> {
+        let value: T = serde_json::from_value(row).map_err(json)?;
+        let read = fields(&value)?;
+        Ok(Self { value, read })
+    }
+
+    fn changes(&self) -> Result<Changes, StoreError> {
+        let mut set = fields(&self.value)?;
+        let unset = self
+            .read
+            .keys()
+            .filter(|key| !set.contains_key(*key))
+            .cloned()
+            .collect();
+        set.retain(|key, value| self.read.get(key) != Some(value));
+        Ok(Changes { set, unset })
+    }
+}
+
+impl<T> Deref for Stored<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T> DerefMut for Stored<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.value
+    }
+}
+
+async fn session_for(
+    tx: &mut Tx,
+    id: &str,
+    lock: &str,
+) -> Result<Option<Stored<SessionMeta>>, StoreError> {
     let row: Option<Value> = sqlx::query_scalar(&format!(
         "select meta from sessions where id = $1 for {lock}"
     ))
@@ -200,18 +295,16 @@ async fn session_for(tx: &mut Tx, id: &str, lock: &str) -> Result<Option<Session
     .fetch_optional(&mut **tx)
     .await
     .map_err(db)?;
-    row.map(|meta| serde_json::from_value(meta).map_err(json))
-        .transpose()
+    row.map(Stored::read).transpose()
 }
 
-async fn run_in(tx: &mut Tx, id: &str) -> Result<Option<RunMeta>, StoreError> {
+async fn run_in(tx: &mut Tx, id: &str) -> Result<Option<Stored<RunMeta>>, StoreError> {
     let row: Option<Value> = sqlx::query_scalar("select meta from runs where id = $1")
         .bind(id)
         .fetch_optional(&mut **tx)
         .await
         .map_err(db)?;
-    row.map(|meta| serde_json::from_value(meta).map_err(json))
-        .transpose()
+    row.map(Stored::read).transpose()
 }
 
 async fn last_seq(tx: &mut Tx, session: &str) -> Result<u64, StoreError> {
@@ -263,29 +356,52 @@ async fn insert_session(tx: &mut Tx, meta: &SessionMeta) -> Result<(), StoreErro
     Ok(())
 }
 
-async fn write_session(tx: &mut Tx, meta: &SessionMeta) -> Result<(), StoreError> {
-    sqlx::query(
-        "update sessions set active_run = $2, lease_holder = $3, lease_expires_at = $4, updated_at = $5, meta = $6 where id = $1",
-    )
-    .bind(&meta.id)
-    .bind(&meta.active_run)
-    .bind(&meta.lease_holder)
-    .bind(meta.lease_expires_at)
-    .bind(meta.updated_at)
-    .bind(serde_json::to_value(meta).map_err(json)?)
-    .execute(&mut **tx)
-    .await
-    .map_err(db)?;
+fn update_meta<'a>(table: &str, changes: &'a Changes) -> QueryBuilder<'a, Postgres> {
+    let mut update = QueryBuilder::new(format!("update {table} set meta = (meta - "));
+    update
+        .push_bind(&changes.unset)
+        .push("::text[]) || ")
+        .push_bind(Json(&changes.set));
+    update
+}
+
+async fn write_session(tx: &mut Tx, session: &Stored<SessionMeta>) -> Result<(), StoreError> {
+    let changes = session.changes()?;
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let mut update = update_meta("sessions", &changes);
+    if changes.touches("active_run") {
+        update
+            .push(", active_run = ")
+            .push_bind(&session.active_run);
+    }
+    if changes.touches("lease_holder") {
+        update
+            .push(", lease_holder = ")
+            .push_bind(&session.lease_holder);
+    }
+    if changes.touches("lease_expires_at") {
+        update
+            .push(", lease_expires_at = ")
+            .push_bind(session.lease_expires_at);
+    }
+    if changes.touches("updated_at") {
+        update.push(", updated_at = ").push_bind(session.updated_at);
+    }
+    update.push(" where id = ").push_bind(&session.id);
+    update.build().execute(&mut **tx).await.map_err(db)?;
     Ok(())
 }
 
-async fn write_run(tx: &mut Tx, run: &RunMeta) -> Result<(), StoreError> {
-    sqlx::query("update runs set meta = $2 where id = $1")
-        .bind(&run.id)
-        .bind(serde_json::to_value(run).map_err(json)?)
-        .execute(&mut **tx)
-        .await
-        .map_err(db)?;
+async fn write_run(tx: &mut Tx, run: &Stored<RunMeta>) -> Result<(), StoreError> {
+    let changes = run.changes()?;
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let mut update = update_meta("runs", &changes);
+    update.push(" where id = ").push_bind(&run.id);
+    update.build().execute(&mut **tx).await.map_err(db)?;
     Ok(())
 }
 
@@ -332,7 +448,10 @@ async fn commit(tx: Tx) -> Result<(), StoreError> {
 }
 
 impl PgStore {
-    async fn leased(&self, lease: &Lease) -> Result<(Tx, SessionMeta, RunMeta, i64), FenceError> {
+    async fn leased(
+        &self,
+        lease: &Lease,
+    ) -> Result<(Tx, Stored<SessionMeta>, Stored<RunMeta>, i64), FenceError> {
         let mut tx = self.begin().await?;
         let now = self.now(&mut tx).await?;
         let session = session_for(&mut tx, &lease.session, "update")
@@ -613,8 +732,7 @@ impl Store for PgStore {
         .map_err(db)?;
         let mut reaped = Vec::new();
         for row in rows {
-            let mut session: SessionMeta =
-                serde_json::from_value(row.try_get("meta").map_err(db)?).map_err(json)?;
+            let mut session: Stored<SessionMeta> = Stored::read(row.try_get("meta").map_err(db)?)?;
             let Some(run_id) = session.active_run.clone() else {
                 continue;
             };
@@ -695,8 +813,7 @@ impl Store for PgStore {
         .map_err(db)?;
         let mut claimed = Vec::new();
         for row in rows {
-            let mut session: SessionMeta =
-                serde_json::from_value(row.try_get("meta").map_err(db)?).map_err(json)?;
+            let mut session: Stored<SessionMeta> = Stored::read(row.try_get("meta").map_err(db)?)?;
             let Some(run_id) = session.active_run.clone() else {
                 continue;
             };
@@ -708,7 +825,10 @@ impl Store for PgStore {
                 write_session(&mut tx, &session).await?;
                 write_run(&mut tx, &run).await?;
                 insert_entries(&mut tx, &session.id, &[entry]).await?;
-                claimed.push(Claimed { lease, run });
+                claimed.push(Claimed {
+                    lease,
+                    run: run.value,
+                });
             }
         }
         commit(tx).await?;

@@ -193,6 +193,7 @@ impl AppState {
         if free == 0 {
             return;
         }
+        let claimed_at = tokio::time::Instant::now();
         let claimed = match self
             .store
             .claim_queued(
@@ -210,11 +211,12 @@ impl AppState {
         };
         for claim in claimed {
             match self.limits.acquire(&claim.run.tenant) {
-                Ok(slot) => plans::resume(Arc::clone(self), claim, slot).await,
+                Ok(slot) => plans::resume(Arc::clone(self), claim, claimed_at, slot).await,
                 Err(error) => {
                     let writer = dive_runtime::writer::RunWriter::resume(
                         Arc::clone(&self.store),
                         claim.lease,
+                        claimed_at,
                         None,
                     );
                     if let Err(fence) = writer.requeue(&error.to_string()).await {

@@ -268,6 +268,12 @@ impl Runtime {
         self.catalog.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_catalog(mut self, catalog: Arc<dyn dive_core::catalog::Catalog>) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
     pub fn tenant(&self) -> Option<&Arc<crate::tenant::TenantCatalog>> {
         self.tenant.as_ref()
     }
@@ -1101,13 +1107,16 @@ pub fn postgres_settings(config: &dive_config::Config) -> Result<dive_store::PgS
     })
 }
 
-pub async fn migrate_store(config: &dive_config::Config, options: &RuntimeOptions) -> Result<()> {
+pub async fn migrate_store(
+    config: &dive_config::Config,
+    options: &RuntimeOptions,
+) -> Result<Option<i64>> {
     if storage_backend(config, options)? != dive_config::StorageBackend::Postgres {
-        return Ok(());
+        return Ok(None);
     }
     let store =
         dive_store::PgStore::open(&postgres_settings(config)?).map_err(anyhow::Error::msg)?;
-    store.migrate().await.map_err(anyhow::Error::msg)
+    store.migrate().await.map(Some).map_err(anyhow::Error::msg)
 }
 
 pub fn storage_backend(
