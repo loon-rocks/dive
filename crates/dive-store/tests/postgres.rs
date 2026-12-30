@@ -366,17 +366,13 @@ async fn a_below_floor_schema_check_recovers_after_migration() {
         return;
     };
     let pool = admin(&settings).await;
-    // Revert migration 0003's DDL so re-running `migrate()` below can recreate it.
-    sqlx::query("drop index if exists runs_queued")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("delete from _sqlx_migrations where version >= $1")
+    // Mark migrations at/above the floor unapplied without touching DDL so the test stays
+    // independent of whichever migration sits at POSTGRES_SCHEMA_FLOOR.
+    sqlx::query("update _sqlx_migrations set success = false where version >= $1")
         .bind(POSTGRES_SCHEMA_FLOOR)
         .execute(&pool)
         .await
         .unwrap();
-    pool.close().await;
 
     let below = POSTGRES_SCHEMA_FLOOR - 1;
     let supported_handle = PgStore::open(&settings).unwrap();
@@ -390,7 +386,13 @@ async fn a_below_floor_schema_check_recovers_after_migration() {
         );
     }
 
-    // Migrate to supported schema (>= POSTGRES_SCHEMA_FLOOR): first handle recovers.
+    // Bring the database back to supported schema (>= POSTGRES_SCHEMA_FLOOR): first handle recovers.
+    sqlx::query("update _sqlx_migrations set success = true where version >= $1")
+        .bind(POSTGRES_SCHEMA_FLOOR)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
     PgStore::open(&settings).unwrap().migrate().await.unwrap();
 
     assert_eq!(list_count(&supported_handle).await, 0);
