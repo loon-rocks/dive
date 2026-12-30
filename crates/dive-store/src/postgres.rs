@@ -49,7 +49,7 @@ pub struct Missing {
 pub struct PgStore {
     pool: PgPool,
     clock: Option<Clock>,
-    checked: OnceCell<Result<(), String>>,
+    checked: OnceCell<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -244,11 +244,8 @@ impl PgStore {
     }
 
     async fn ready(&self) -> Result<(), StoreError> {
-        self.checked
-            .get_or_init(|| async { self.check().await.map(drop).map_err(|e| e.0) })
-            .await
-            .clone()
-            .map_err(StoreError)
+        self.checked.get_or_try_init(|| self.check()).await?;
+        Ok(())
     }
 
     pub(crate) async fn begin(&self) -> Result<Tx, StoreError> {

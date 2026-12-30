@@ -42,7 +42,7 @@ The database needs Dive's tables first. `dive serve` creates or updates them whe
 DIVE_STORAGE=postgres dive store migrate
 ```
 
-Every other command that opens the store checks the schema. It refuses a database that has none, or one older than the oldest schema it works with, naming both versions. It accepts a newer one.
+Every other command that opens the store checks the schema. It refuses a database that has none, or one older than the oldest schema it works with, naming both versions. It accepts a newer one. A failed check — whether the database is unmigrated, below the floor, or unreachable — is not cached, so a running process recovers on the next operation once Postgres is reachable and migrated.
 
 ### Older versions of Dive on a newer database
 
