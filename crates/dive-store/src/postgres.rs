@@ -13,7 +13,10 @@
 //! deploy, `jti_taken` also checks live `runs.meta->'answer_jtis'` (via the
 //! partial GIN index `runs_answer_jtis`) so answer `jti`s written by older
 //! schema-3 replicas are still rejected on schema-4 replicas while their runs
-//! exist.
+//! exist, and `delete_session` locks the session and its runs before
+//! backfilling any missing `runs` and `answer_jtis` into `used_jtis` prior to
+//! cascading so schema-3-written runs/answers stay rejected even if deleted
+//! after the rollout finishes.
 //!
 //! # Deferred retention and partitioning
 //!
@@ -593,6 +596,58 @@ async fn reserve_jti(
     Ok(inserted.rows_affected() == 1)
 }
 
+async fn backfill_session_jtis(tx: &mut Tx, session_id: &str) -> Result<(), StoreError> {
+    sqlx::query(
+        "insert into used_jtis (jti, run_id, expires_at) \
+         select \
+             id, \
+             id, \
+             case \
+                 when jsonb_typeof(meta->'token_expires_at') = 'number' then \
+                     case \
+                         when (meta->>'token_expires_at') ~ '^-?[0-9]+$' then \
+                             case \
+                                 when (meta->>'token_expires_at')::numeric between -9223372036854775808 and 9223372036854775807 \
+                                 then (meta->>'token_expires_at')::bigint \
+                                 else null \
+                             end \
+                         else null \
+                     end \
+                 else null \
+             end \
+         from runs \
+         where session_id = $1 \
+         on conflict (jti) do nothing",
+    )
+    .bind(session_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(db)?;
+    sqlx::query(
+        "insert into used_jtis (jti, run_id, expires_at) \
+         select \
+             elem #>> '{}', \
+             runs.id, \
+             null \
+         from runs \
+         cross join lateral jsonb_array_elements( \
+             case \
+                 when jsonb_typeof(runs.meta->'answer_jtis') = 'array' then runs.meta->'answer_jtis' \
+                 else '[]'::jsonb \
+             end \
+         ) as elem \
+         where runs.session_id = $1 \
+           and jsonb_typeof(elem) = 'string' \
+           and length(elem #>> '{}') > 0 \
+         on conflict (jti) do nothing",
+    )
+    .bind(session_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
 async fn commit(tx: Tx) -> Result<(), StoreError> {
     tx.commit().await.map_err(db)
 }
@@ -749,12 +804,29 @@ impl Store for PgStore {
     }
 
     async fn delete_session(&self, id: &str) -> Result<bool, StoreError> {
-        self.ready().await?;
-        let deleted = sqlx::query("delete from sessions where id = $1")
+        let mut tx = self.begin().await?;
+        let exists: Option<String> =
+            sqlx::query_scalar("select id from sessions where id = $1 for update")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db)?;
+        if exists.is_none() {
+            tx.rollback().await.map_err(db)?;
+            return Ok(false);
+        }
+        sqlx::query("select id from runs where session_id = $1 order by id for update")
             .bind(id)
-            .execute(&self.pool)
+            .fetch_all(&mut *tx)
             .await
             .map_err(db)?;
+        backfill_session_jtis(&mut tx, id).await?;
+        let deleted = sqlx::query("delete from sessions where id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        commit(tx).await?;
         Ok(deleted.rows_affected() > 0)
     }
 

@@ -131,11 +131,11 @@ pub async fn check_turn(
     if agent(&runtime, &request.agent).is_none() {
         return Err(TurnFailure::NoAgent(request.agent.clone()));
     }
-    if let Some(existing) = store.get_run(&request.run_id).await? {
-        return Err(taken(existing, &request.identity.tenant));
-    }
     if store.jti_used(&request.run_id).await? {
-        return Err(TurnFailure::JtiTaken);
+        return Err(match store.get_run(&request.run_id).await? {
+            Some(existing) => taken(existing, &request.identity.tenant),
+            None => TurnFailure::JtiTaken,
+        });
     }
     if let Some(run) = session.active_run {
         return Err(TurnFailure::Busy {
@@ -257,5 +257,102 @@ mod tests {
             "Answers questions."
         );
         assert!(agent(&runtime, dive_core::agent::doc::CHAT_AGENT).is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_same_tenant_retry_during_check_turn_preserves_duplicate_ids() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = runtime(root.path());
+        let inner: Arc<dyn Store> = Arc::new(dive_store::MemoryStore::new());
+        let identity = Identity {
+            user: "ada".into(),
+            tenant: "acme".into(),
+            deployment: "test".into(),
+            environment: "test".into(),
+        };
+        let conv = create(inner.as_ref(), &identity).await.unwrap();
+        let concurrent = dive_core::store::StartRun {
+            run_id: "retry-turn-jti".into(),
+            session: conv.id.clone(),
+            kind: SessionKind::Chat,
+            holder: "pod-1".into(),
+            token_expires_at: Some(1_800_000_000_000),
+            resumable: false,
+            token: None,
+            started: dive_core::store::RunStarted {
+                input: serde_json::json!("hi"),
+                identity: identity.clone(),
+                trace_id: None,
+                plan: None,
+                synthetic: false,
+                catalog: None,
+            },
+        };
+        let store: Arc<dyn Store> = Arc::new(crate::ops::run::tests::CommitBetweenChecks {
+            inner: Arc::clone(&inner),
+            pending: std::sync::Mutex::new(Some(concurrent.clone())),
+        });
+        let request = StartTurn {
+            session: conv.id.clone(),
+            agent: "helper".into(),
+            message: "hi".into(),
+            run_id: "retry-turn-jti".into(),
+            identity: identity.clone(),
+            token: None,
+        };
+        let checked = check_turn(&runtime, &store, &request).await.err();
+        // With jti_used checked first, get_run isn't called before jti_used, so
+        // check_turn returns Ok (leaving atomic start_run to resolve Duplicate)
+        // and NEVER returns JtiTaken for a same-tenant live run.
+        assert!(
+            checked.is_none(),
+            "same-tenant concurrent retry must not return JtiTaken: {checked:?}"
+        );
+
+        // Commit the concurrent run and verify check_turn resolves jti_used -> get_run
+        // to Duplicate with winning ids for same tenant, and JtiTaken without ids
+        // for another tenant.
+        inner.start_run(concurrent).await.unwrap();
+        let again = check_turn(&runtime, &inner, &request)
+            .await
+            .err()
+            .expect("committed jti must fail");
+        assert!(
+            matches!(
+                again,
+                TurnFailure::Duplicate { ref run, ref session }
+                    if run == "retry-turn-jti" && session == &conv.id
+            ),
+            "expected Duplicate with winning ids, got {again:?}"
+        );
+
+        let other_conv = create(
+            inner.as_ref(),
+            &Identity {
+                tenant: "globex".into(),
+                ..identity.clone()
+            },
+        )
+        .await
+        .unwrap();
+        let other_err = check_turn(
+            &runtime,
+            &inner,
+            &StartTurn {
+                session: other_conv.id,
+                identity: Identity {
+                    tenant: "globex".into(),
+                    ..identity
+                },
+                ..request
+            },
+        )
+        .await
+        .err()
+        .expect("other tenant must fail");
+        assert!(
+            matches!(other_err, TurnFailure::JtiTaken),
+            "expected JtiTaken without ids, got {other_err:?}"
+        );
     }
 }

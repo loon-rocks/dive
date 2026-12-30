@@ -1543,6 +1543,7 @@ async fn schema_4_rejects_answer_jti_written_by_schema_3_replica_into_runs_meta(
         .id;
     // Simulate an older schema-3 replica writing a run and an answer_jti directly into `runs`
     // without touching `used_jtis`.
+    let known_exp = 1_800_099_000_000_i64;
     let pool = admin(&settings).await;
     sqlx::query("insert into runs (id, session_id, meta) values ($1, $2, $3)")
         .bind("s3-run")
@@ -1558,12 +1559,12 @@ async fn schema_4_rejects_answer_jti_written_by_schema_3_replica_into_runs_meta(
             "deployment": "serve",
             "environment": "production",
             "started_at": 1,
+            "token_expires_at": known_exp,
             "answer_jtis": ["s3-ans-jti"]
         }))
         .execute(&pool)
         .await
         .unwrap();
-    pool.close().await;
 
     assert!(store.jti_used("s3-run").await.unwrap());
     assert!(store.jti_used("s3-ans-jti").await.unwrap());
@@ -1587,6 +1588,140 @@ async fn schema_4_rejects_answer_jti_written_by_schema_3_replica_into_runs_meta(
         assert_eq!(
             store
                 .answer("s4-live", &go_answer(s3_jti, Some(1_800_005_000_000)))
+                .await
+                .unwrap(),
+            AnswerOutcome::JtiUsed
+        );
+    }
+
+    // Deleting the schema-3-written session after upgrading to schema 4 must backfill
+    // both its run id (preserving known token_expires_at) and answer_jtis into used_jtis
+    // before cascading, so both remain rejected afterwards.
+    assert!(store.delete_session(&s_old).await.unwrap());
+    let backfilled: Vec<(String, String, Option<i64>)> = sqlx::query_as(
+        "select jti, run_id, expires_at from used_jtis where jti in ('s3-run', 's3-ans-jti') order by jti",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    assert_eq!(
+        backfilled,
+        vec![
+            ("s3-ans-jti".into(), "s3-run".into(), None),
+            ("s3-run".into(), "s3-run".into(), Some(known_exp)),
+        ]
+    );
+    for s3_jti in ["s3-run", "s3-ans-jti"] {
+        assert!(store.jti_used(s3_jti).await.unwrap());
+        assert!(matches!(
+            store
+                .start_run(start(s3_jti, &s_new, "pod", SessionKind::Chat))
+                .await,
+            Err(StartError::JtiUsed { .. })
+        ));
+        assert_eq!(
+            store
+                .answer("s4-live", &go_answer(s3_jti, Some(1_800_005_000_000)))
+                .await
+                .unwrap(),
+            AnswerOutcome::JtiUsed
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_session_locks_and_backfills_concurrent_schema_3_run_and_answer_writes() {
+    let Some((settings, store)) = migrated().await else {
+        return;
+    };
+    let s_old = store
+        .create_session(NewSession::plan("old-conc", "approve", &ada()))
+        .await
+        .unwrap()
+        .id;
+    let known_exp = 1_800_088_000_000_i64;
+    let pool = admin(&settings).await;
+    sqlx::query("insert into runs (id, session_id, meta) values ($1, $2, $3)")
+        .bind("s3-conc-run")
+        .bind(&s_old)
+        .bind(json!({
+            "id": "s3-conc-run",
+            "session": s_old,
+            "kind": "plan",
+            "status": "suspended",
+            "first_seq": 1,
+            "tenant": "local",
+            "owner": "ada",
+            "deployment": "serve",
+            "environment": "production",
+            "started_at": 1,
+            "token_expires_at": known_exp,
+            "answer_jtis": []
+        }))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Open a concurrent transaction simulating a schema-3 replica holding the
+    // session and run rows while appending a new answer_jti to runs.meta.
+    let mut s3_tx = pool.begin().await.unwrap();
+    sqlx::query("select id from sessions where id = $1 for update")
+        .bind(&s_old)
+        .fetch_one(&mut *s3_tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update runs set meta = jsonb_set(meta, '{answer_jtis}', '[\"s3-conc-ans\"]'::jsonb) \
+         where id = 's3-conc-run'",
+    )
+    .execute(&mut *s3_tx)
+    .await
+    .unwrap();
+
+    // Start schema-4 delete_session concurrently; it must block until s3_tx commits
+    // and then preserve both the run id and the newly committed answer_jti.
+    let deleting = {
+        let store = Arc::clone(&store);
+        let s_old = s_old.clone();
+        tokio::spawn(async move { store.delete_session(&s_old).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !deleting.is_finished(),
+        "delete_session must wait on the locked session/run before cascading"
+    );
+    s3_tx.commit().await.unwrap();
+    assert!(deleting.await.unwrap().unwrap());
+
+    let backfilled: Vec<(String, String, Option<i64>)> = sqlx::query_as(
+        "select jti, run_id, expires_at from used_jtis where jti in ('s3-conc-run', 's3-conc-ans') order by jti",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    assert_eq!(
+        backfilled,
+        vec![
+            ("s3-conc-ans".into(), "s3-conc-run".into(), None),
+            ("s3-conc-run".into(), "s3-conc-run".into(), Some(known_exp)),
+        ]
+    );
+
+    let fresh = session(&store).await;
+    suspended_plan_run(&store, "s4-conc-live", None).await;
+    for jti in ["s3-conc-run", "s3-conc-ans"] {
+        assert!(store.jti_used(jti).await.unwrap());
+        assert!(matches!(
+            store
+                .start_run(start(jti, &fresh, "pod", SessionKind::Chat))
+                .await,
+            Err(StartError::JtiUsed { .. })
+        ));
+        assert_eq!(
+            store
+                .answer("s4-conc-live", &go_answer(jti, Some(1_800_005_000_000)))
                 .await
                 .unwrap(),
             AnswerOutcome::JtiUsed

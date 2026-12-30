@@ -243,11 +243,11 @@ pub async fn start_plan(
         .await
         .map_err(StartFailure::Internal)?;
     let doc = check_plan(runtime, &plan, &mut input)?;
-    if let Some(existing) = store.get_run(&run_id).await? {
-        return Err(duplicate(existing, &identity.tenant));
-    }
     if store.jti_used(&run_id).await? {
-        return Err(StartFailure::JtiTaken);
+        return Err(match store.get_run(&run_id).await? {
+            Some(existing) => duplicate(existing, &identity.tenant),
+            None => StartFailure::JtiTaken,
+        });
     }
     let steps = Arc::new(StepEntries::new(resumable));
     let events: Arc<dyn EventSink> = Arc::new(TeeSink::new(vec![steps.clone(), events]));
@@ -1059,7 +1059,7 @@ pub fn follow_run(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use futures::StreamExt;
 
@@ -2188,5 +2188,292 @@ mod tests {
                 ..
             })
         )));
+    }
+
+    pub(crate) struct CommitBetweenChecks {
+        pub(crate) inner: Arc<dyn Store>,
+        pub(crate) pending: std::sync::Mutex<Option<StartRun>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Store for CommitBetweenChecks {
+        async fn create_session(
+            &self,
+            new: NewSession,
+        ) -> Result<dive_core::store::SessionMeta, StoreError> {
+            self.inner.create_session(new).await
+        }
+        async fn get_session(
+            &self,
+            id: &str,
+        ) -> Result<Option<dive_core::store::SessionMeta>, StoreError> {
+            self.inner.get_session(id).await
+        }
+        async fn list_sessions(
+            &self,
+            filter: &dive_core::store::SessionFilter,
+            page: dive_core::store::Page,
+        ) -> Result<dive_core::store::SessionPage, StoreError> {
+            self.inner.list_sessions(filter, page).await
+        }
+        async fn session_origins(
+            &self,
+            tenant: &str,
+            kind: Option<SessionKind>,
+        ) -> Result<Vec<dive_core::store::SessionOrigin>, StoreError> {
+            self.inner.session_origins(tenant, kind).await
+        }
+        async fn delete_session(&self, id: &str) -> Result<bool, StoreError> {
+            self.inner.delete_session(id).await
+        }
+        async fn set_active_agent(
+            &self,
+            lease: &dive_core::store::Lease,
+            agent: &str,
+        ) -> Result<(), dive_core::store::FenceError> {
+            self.inner.set_active_agent(lease, agent).await
+        }
+        async fn set_attachments(
+            &self,
+            id: &str,
+            attachments: &[dive_core::store::Attachment],
+        ) -> Result<(), StoreError> {
+            self.inner.set_attachments(id, attachments).await
+        }
+        async fn start_run(&self, start: StartRun) -> Result<dive_core::store::Lease, StartError> {
+            let next = self.pending.lock().unwrap().take();
+            if let Some(concurrent) = next {
+                let _ = self.inner.start_run(concurrent).await;
+            }
+            self.inner.start_run(start).await
+        }
+        async fn append(
+            &self,
+            lease: &dive_core::store::Lease,
+            entries: &[Entry],
+        ) -> Result<(), dive_core::store::FenceError> {
+            self.inner.append(lease, entries).await
+        }
+        async fn renew(
+            &self,
+            lease: &dive_core::store::Lease,
+        ) -> Result<dive_core::store::Renewal, dive_core::store::FenceError> {
+            self.inner.renew(lease).await
+        }
+        async fn end_run(
+            &self,
+            lease: &dive_core::store::Lease,
+            ended: RunEnded,
+        ) -> Result<(), dive_core::store::FenceError> {
+            self.inner.end_run(lease, ended).await
+        }
+        async fn request_cancel(
+            &self,
+            run: &str,
+            by: &str,
+        ) -> Result<dive_core::store::CancelOutcome, StoreError> {
+            self.inner.request_cancel(run, by).await
+        }
+        async fn reap_expired(
+            &self,
+            limit: usize,
+        ) -> Result<Vec<dive_core::store::Reaped>, StoreError> {
+            self.inner.reap_expired(limit).await
+        }
+        async fn requeue(
+            &self,
+            lease: &dive_core::store::Lease,
+            reason: &str,
+        ) -> Result<(), dive_core::store::FenceError> {
+            self.inner.requeue(lease, reason).await
+        }
+        async fn suspend(
+            &self,
+            lease: &dive_core::store::Lease,
+            question: &Question,
+        ) -> Result<(), dive_core::store::FenceError> {
+            self.inner.suspend(lease, question).await
+        }
+        async fn answer(
+            &self,
+            run: &str,
+            answer: &dive_core::store::Answer,
+        ) -> Result<dive_core::store::AnswerOutcome, StoreError> {
+            self.inner.answer(run, answer).await
+        }
+        async fn claim_queued(
+            &self,
+            holder: &str,
+            limit: usize,
+            skip_tenants: &[String],
+        ) -> Result<Vec<Claimed>, StoreError> {
+            self.inner.claim_queued(holder, limit, skip_tenants).await
+        }
+        async fn get_run(&self, id: &str) -> Result<Option<RunMeta>, StoreError> {
+            let found = self.inner.get_run(id).await?;
+            // Simulate a concurrent request committing right after get_run misses.
+            if found.is_none() {
+                let next = self.pending.lock().unwrap().take();
+                if let Some(start) = next {
+                    let _ = self.inner.start_run(start).await;
+                }
+            }
+            Ok(found)
+        }
+        async fn jti_used(&self, jti: &str) -> Result<bool, StoreError> {
+            self.inner.jti_used(jti).await
+        }
+        async fn load_entries(
+            &self,
+            session: &str,
+            after: Option<u64>,
+        ) -> Result<Vec<Entry>, StoreError> {
+            self.inner.load_entries(session, after).await
+        }
+        async fn append_spans(
+            &self,
+            session: &str,
+            spans: &[dive_core::store::Span],
+        ) -> Result<(), StoreError> {
+            self.inner.append_spans(session, spans).await
+        }
+        async fn load_spans(
+            &self,
+            session: &str,
+        ) -> Result<Vec<dive_core::store::Span>, StoreError> {
+            self.inner.load_spans(session).await
+        }
+        async fn record_tool_shape(
+            &self,
+            tool: &str,
+            schema: &Value,
+            example: &Value,
+        ) -> Result<(), StoreError> {
+            self.inner.record_tool_shape(tool, schema, example).await
+        }
+        async fn tool_shapes(&self) -> Result<Vec<dive_core::store::ToolShape>, StoreError> {
+            self.inner.tool_shapes().await
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_same_tenant_retry_during_start_plan_precheck_preserves_duplicate_ids() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = two_step_runtime(root.path());
+        let inner: Arc<dyn Store> = Arc::new(dive_store::MemoryStore::new());
+        let identity = Identity {
+            user: "ada".into(),
+            tenant: "acme".into(),
+            deployment: "test".into(),
+            environment: "test".into(),
+        };
+        let winning = inner
+            .create_session(NewSession::plan("stamps", "stamps", &identity))
+            .await
+            .unwrap();
+        let concurrent = StartRun {
+            run_id: "retry-plan-jti".into(),
+            session: winning.id.clone(),
+            kind: SessionKind::Plan,
+            holder: "pod-1".into(),
+            token_expires_at: Some(1_800_000_000_000),
+            resumable: true,
+            token: None,
+            started: RunStarted {
+                input: serde_json::json!({}),
+                identity: identity.clone(),
+                trace_id: None,
+                plan: None,
+                synthetic: false,
+                catalog: None,
+            },
+        };
+        let store: Arc<dyn Store> = Arc::new(CommitBetweenChecks {
+            inner: Arc::clone(&inner),
+            pending: std::sync::Mutex::new(Some(concurrent)),
+        });
+
+        let err = start_plan(
+            &runtime,
+            &store,
+            StartPlan {
+                plan: "stamps".into(),
+                input: serde_json::json!({}),
+                title: None,
+                run_id: "retry-plan-jti".into(),
+                identity: identity.clone(),
+                token: None,
+                resumable: true,
+            },
+            RunControl::new(),
+            Arc::new(dive_core::NullSink),
+        )
+        .await
+        .err()
+        .expect("reused jti must fail");
+        assert!(
+            matches!(
+                err,
+                StartFailure::Duplicate { ref run, ref session }
+                    if run == "retry-plan-jti" && session == &winning.id
+            ),
+            "expected Duplicate with winning ids, got {err:?}"
+        );
+
+        // When jti_used is checked first, a run already committed before jti_used
+        // also resolves to Duplicate with winning ids (and not JtiTaken).
+        let already_err = start_plan(
+            &runtime,
+            &inner,
+            StartPlan {
+                plan: "stamps".into(),
+                input: serde_json::json!({}),
+                title: None,
+                run_id: "retry-plan-jti".into(),
+                identity: identity.clone(),
+                token: None,
+                resumable: true,
+            },
+            RunControl::new(),
+            Arc::new(dive_core::NullSink),
+        )
+        .await
+        .err()
+        .expect("already-committed jti must fail");
+        assert!(
+            matches!(
+                already_err,
+                StartFailure::Duplicate { ref run, ref session }
+                    if run == "retry-plan-jti" && session == &winning.id
+            ),
+            "expected Duplicate with winning ids, got {already_err:?}"
+        );
+
+        // Other tenant colliding on the same live jti still gets JtiTaken without ids.
+        let other_err = start_plan(
+            &runtime,
+            &inner,
+            StartPlan {
+                plan: "stamps".into(),
+                input: serde_json::json!({}),
+                title: None,
+                run_id: "retry-plan-jti".into(),
+                identity: Identity {
+                    tenant: "globex".into(),
+                    ..identity
+                },
+                token: None,
+                resumable: true,
+            },
+            RunControl::new(),
+            Arc::new(dive_core::NullSink),
+        )
+        .await
+        .err()
+        .expect("other tenant must fail");
+        assert!(
+            matches!(other_err, StartFailure::JtiTaken),
+            "expected JtiTaken without ids, got {other_err:?}"
+        );
     }
 }
