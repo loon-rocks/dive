@@ -9,7 +9,11 @@
 //! `insert ... on conflict (jti) do nothing`; a rolled-back transaction never
 //! leaves a reservation behind. Only the `jti`, `run_id` and token expiry
 //! (epoch milliseconds, nullable for local runs and legacy rows migrated from
-//! schema <= 3) are stored — never raw tokens.
+//! schema <= 3) are stored — never raw tokens. During a schema-3/4 rolling
+//! deploy, `jti_taken` also checks live `runs.meta->'answer_jtis'` (via the
+//! partial GIN index `runs_answer_jtis`) so answer `jti`s written by older
+//! schema-3 replicas are still rejected on schema-4 replicas while their runs
+//! exist.
 //!
 //! # Deferred retention and partitioning
 //!
@@ -18,7 +22,8 @@
 //! monthly partitioning (decision recorded in issue #309). When retention is
 //! added later, plan on batched deletes rather than rebuilding `entries` for
 //! month partitioning unless load testing warrants partitioning, and retain
-//! `used_jtis` rows at least until `expires_at` has passed.
+//! `used_jtis` rows at least until `expires_at` + JWT leeway (30s) + clock skew
+//! has passed.
 
 use crate::session::{self as ops, Clock};
 use dive_core::store::{
@@ -549,7 +554,10 @@ async fn jti_taken<'e>(
     jti: &str,
 ) -> Result<Option<StartError>, StoreError> {
     let row: (Option<String>, bool) = sqlx::query_as(
-        "select (select session_id from runs where id = $1), exists(select 1 from used_jtis where jti = $1)",
+        "select \
+            (select session_id from runs where id = $1), \
+            exists(select 1 from used_jtis where jti = $1) \
+                or exists(select 1 from runs where jsonb_typeof(meta->'answer_jtis') = 'array' and (meta->'answer_jtis') ? $1)",
     )
     .bind(jti)
     .fetch_one(executor)
@@ -1043,6 +1051,10 @@ impl Store for PgStore {
             .map_err(db)?;
         row.map(|meta| serde_json::from_value(meta).map_err(json))
             .transpose()
+    }
+
+    async fn jti_used(&self, jti: &str) -> Result<bool, StoreError> {
+        Ok(self.jti_taken(jti).await?.is_some())
     }
 
     async fn load_entries(

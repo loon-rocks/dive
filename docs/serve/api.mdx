@@ -116,7 +116,7 @@ Authorization: Bearer <a fresh run token>
 Returns 202 with the run, now `queued`; a process picks it up within 2 seconds.
 
 - **Who answers.** Only the user who started the run. The token's `sub` must be the run's starter, its `tenant` the run's tenant, and its `plan` claim the run's plan. Sign it like a start token, with a new `jti` for each answer; the run's `http` tools send it as the bearer token from then on, so it should outlive the rest of the run.
-- **A fresh `jti`.** A token whose `jti` started a run, the start token of this run included, or brought an earlier answer gets `409 idempotency_violation`, even after that run's session is deleted, so a replayed token can't start a run, move one on, or swap in an old token.
+- **A fresh `jti`.** A token whose `jti` started a run, the start token of this run included, or brought an earlier answer to this run gets `409 idempotency_violation`, so a replayed answer can't move the run on or swap in an old token. On the [Postgres store](/serve/postgres), `used_jtis` also keeps `jti`s from earlier answers to other runs and from deleted sessions rejected; on the default file store, deleting a session removes its run records and answer-`jti` tracking is per run.
 - **Which question.** `path` is the suspended run's `question.path`. The answer must match `question.schema`.
 - **Inside `map`.** Each item's `ask` has its own path and is asked in turn; an answered one keeps its answer when the step runs again.
 

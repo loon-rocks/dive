@@ -223,3 +223,33 @@ impl FromRequestParts<Arc<AppState>> for Caller {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Claims;
+
+    fn claims_with_exp(exp: u64) -> Claims {
+        Claims {
+            sub: "ada".into(),
+            tenant: "acme".into(),
+            scope: String::new(),
+            plan: None,
+            session: None,
+            jti: None,
+            exp,
+        }
+    }
+
+    #[test]
+    fn claims_expires_at_ms_converts_seconds_and_saturates_on_overflow() {
+        assert_eq!(
+            claims_with_exp(1_762_880_831).expires_at_ms(),
+            1_762_880_831_000
+        );
+        assert_eq!(
+            claims_with_exp((i64::MAX / 1000) as u64 + 1).expires_at_ms(),
+            i64::MAX
+        );
+        assert_eq!(claims_with_exp(u64::MAX).expires_at_ms(), i64::MAX);
+    }
+}

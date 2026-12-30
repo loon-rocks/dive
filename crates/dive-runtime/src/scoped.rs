@@ -189,6 +189,10 @@ impl Store for ScopedStore {
         self.run(id).await
     }
 
+    async fn jti_used(&self, jti: &str) -> Result<bool, StoreError> {
+        self.inner.jti_used(jti).await
+    }
+
     async fn load_entries(
         &self,
         session: &str,

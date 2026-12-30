@@ -226,10 +226,7 @@ pub async fn answer(
             "a jti is 1 to {MAX_JTI} letters, digits, `-`, `_`, `.` or `~`"
         )));
     }
-    if jti == meta.id
-        || meta.answer_jtis.contains(&jti)
-        || state.store.get_run(&jti).await?.is_some()
-    {
+    if jti == meta.id || meta.answer_jtis.contains(&jti) || state.store.jti_used(&jti).await? {
         return Err(ServeError::JtiTaken);
     }
     let Json(request) =

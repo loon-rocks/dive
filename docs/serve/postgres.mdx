@@ -79,6 +79,12 @@ grant select on _sqlx_migrations to dive_app;
 
 Deleting a session also deletes its runs, entries and spans through the foreign keys, so `delete` on `sessions` is the only delete the role needs. `used_jtis` has no foreign key to `sessions` or `runs`, so used token `jti`s stay rejected even after their session is deleted.
 
+When upgrading an existing database that uses a least-privilege role such as `dive_app`, apply changes in this order:
+
+1. Run `dive store migrate` as the migrating role. Older schema-3 replicas keep working while the schema expands (`used_jtis` is added and backfilled from existing runs and `answer_jtis`).
+2. Grant `select, insert on used_jtis` to `dive_app` **before** starting schema-4 replicas or clients under that role (otherwise writes fail until the grant is applied).
+3. Roll out schema-4 replicas and drain older schema-3 replicas.
+
 Outside `dive serve`, a process on a shared store has to say who it is: `dive` and the desktop app refuse to open a Postgres store until `[identity].user` and `[identity].tenant` are set, so every session they write names its owner.
 
 ```toml
@@ -94,6 +100,6 @@ tenant = "acme"
 - **Rows a replica can't read.** While replicas run different versions of Dive, an older one can meet a session or run row it can't read. It leaves that row unchanged, logs a warning naming the session (and the run, when the run's row is the unreadable one), and goes on to reap or resume the other runs.
 - **Updates write only what changed.** A process changing a session or run writes just the fields it changed, so fields a newer Dive added to the row stay in place when an older one updates it.
 - **NUL characters.** Postgres can't store a NUL character (`\u0000`) in text or JSON, so Dive replaces each one with `�` (U+FFFD) when it writes titles, messages, tool output, errors, spans and tool shapes. A tool that prints one doesn't stop its run. A tenant or user name that contains one is refused, because replacing it would turn it into a different name. The file store keeps NUL characters as they are.
-- **Replay protection and retention.** Every run start, chat turn and answer reserves its token's `jti` in `used_jtis` inside the same transaction, storing only `(jti, run_id, expires_at)` — never raw tokens. Deleting a session cascades to its runs, entries and spans while leaving `used_jtis` intact, so used `jti`s remain rejected. Dive performs no automatic session or `used_jtis` cleanup yet, and `entries` is not partitioned by month; when retention is added later, batched deletes are planned.
+- **Replay protection and retention.** Every run start, chat turn and answer reserves its token's `jti` in `used_jtis` inside the same transaction, storing only `(jti, run_id, expires_at)` — never raw tokens. Deleting a session cascades to its runs, entries and spans while leaving `used_jtis` intact, so used `jti`s remain rejected. During a rolling upgrade where schema-3 and schema-4 replicas share one database, schema-4 replicas also check live `runs.meta->'answer_jtis'` so answers written by schema-3 replicas stay rejected while their runs exist; however, schema-3 replicas do not write to or consult `used_jtis`, so post-delete replay immunity for runs or answers written by schema-3 replicas (and replays routed to schema-3 replicas) is only complete once all replicas run schema 4. Dive performs no automatic session or `used_jtis` cleanup yet, and `entries` is not partitioned by month; when retention is added later, batched deletes are planned.
 - **Tenants.** Runs stay scoped to the token's tenant on every replica, as they are with the file store.
 - **Where sessions came from.** An app that shows a tenant's sessions, such as the desktop app over a shared database, asks the store for the deployment and environment pairs that tenant's sessions were started from, most recently used first. Postgres answers in one query over the `sessions` table's tenant index rather than by listing the sessions.

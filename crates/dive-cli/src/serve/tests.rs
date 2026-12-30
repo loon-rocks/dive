@@ -2702,3 +2702,340 @@ async fn deleting_a_session_keeps_start_turn_and_answer_jtis_rejected_with_409()
     assert!(body["error"].get("run_id").is_none(), "{body}");
     assert!(body["error"].get("session_id").is_none(), "{body}");
 }
+
+#[tokio::test]
+async fn replay_conflict_codes_do_not_distinguish_live_other_tenant_deleted_or_answer_jtis() {
+    let (base, _calls) = app_server().await;
+    let h = http_harness(&base, false);
+
+    // 1. Live run belonging to another tenant.
+    let other_tenant_token =
+        h.token_with(Some("approve"), "globex", "", json!({"jti": "other-live"}));
+    let (status, _) = h
+        .post(
+            "/v1/plans/approve/runs",
+            &other_tenant_token,
+            "{\"input\": {}}",
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let globex_reader = h.reader("globex");
+    for _ in 0..200 {
+        let (_, body) = h.get("/v1/runs/other-live", &globex_reader).await;
+        if body["status"] == "suspended" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 2. Own completed run (answered with `own-ans-live`), plus a deleted run (`own-del`)
+    //    answered with `own-ans-del`.
+    let own_live_start = h.token_with(Some("approve"), "acme", "", json!({"jti": "own-live"}));
+    let (status, _) = h
+        .post("/v1/plans/approve/runs", &own_live_start, "{\"input\": {}}")
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    h.status_becomes("own-live", "suspended").await;
+    let own_ans_live = h.token_with(Some("approve"), "acme", "", json!({"jti": "own-ans-live"}));
+    let (status, _) = h
+        .post(
+            "/v1/runs/own-live/answers",
+            &own_ans_live,
+            &json!({"path": "step:go", "answer": {"ok": true}}).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    h.status_becomes("own-live", "completed").await;
+
+    let own_del_start = h.token_with(Some("approve"), "acme", "", json!({"jti": "own-del"}));
+    let (status, del_started) = h
+        .post("/v1/plans/approve/runs", &own_del_start, "{\"input\": {}}")
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let del_session = del_started["session_id"].as_str().unwrap().to_string();
+    h.status_becomes("own-del", "suspended").await;
+    let own_ans_del = h.token_with(Some("approve"), "acme", "", json!({"jti": "own-ans-del"}));
+    let (status, _) = h
+        .post(
+            "/v1/runs/own-del/answers",
+            &own_ans_del,
+            &json!({"path": "step:go", "answer": {"ok": true}}).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    h.status_becomes("own-del", "completed").await;
+    assert!(h.state.store.delete_session(&del_session).await.unwrap());
+
+    // On completed run `own-live`, EVERY used jti (other-tenant live, deleted start,
+    // live answer, deleted answer) returns an identical 409 idempotency_violation body,
+    // while an unused jti returns 409 not_asking.
+    let mut bodies = Vec::new();
+    for jti in ["other-live", "own-del", "own-ans-live", "own-ans-del"] {
+        let tok = h.token_with(Some("approve"), "acme", "", json!({"jti": jti}));
+        let (status, body) = h
+            .post(
+                "/v1/runs/own-live/answers",
+                &tok,
+                &json!({"path": "step:go", "answer": {"ok": true}}).to_string(),
+            )
+            .await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::CONFLICT, "idempotency_violation"),
+            "jti={jti}: {body}"
+        );
+        assert!(body["error"].get("run_id").is_none(), "{body}");
+        assert!(body["error"].get("session_id").is_none(), "{body}");
+        bodies.push(body);
+    }
+    for body in &bodies[1..] {
+        assert_eq!(
+            body, &bodies[0],
+            "conflict bodies must be indistinguishable"
+        );
+    }
+    let fresh = h.token_with(Some("approve"), "acme", "", json!({"jti": "fresh-jti"}));
+    let (status, body) = h
+        .post(
+            "/v1/runs/own-live/answers",
+            &fresh,
+            &json!({"path": "step:go", "answer": {"ok": true}}).to_string(),
+        )
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "not_asking"),
+        "{body}"
+    );
+
+    // On a busy chat conversation, a legitimate same-tenant live retry returns 409
+    // idempotency_violation with run_id+session_id; other-tenant live, deleted-session,
+    // and answer jtis all return identical 409 idempotency_violation without ids;
+    // and an unused jti returns 409 turn_in_progress.
+    let (chat_h, _) = chat_harness(vec![
+        Say::Text("Done."),
+        Say::Text("Other."),
+        Say::Slow(500, "Busy."),
+    ]);
+    let conv_del = chat_h.conversation("acme").await;
+    let del_turn_tok = chat_h.turn_token("acme", &conv_del, Some("chat-del-jti"));
+    let (status, _) = chat_h.turn(&del_turn_tok, &conv_del, "hi").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(chat_h.state.store.delete_session(&conv_del).await.unwrap());
+
+    let conv_other = chat_h.conversation("globex").await;
+    let other_turn_tok = chat_h.turn_token("globex", &conv_other, Some("chat-other-live"));
+    let (status, _) = chat_h.turn(&other_turn_tok, &conv_other, "hi").await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Also record a used answer jti in the same store (simulating a shared store).
+    let plan_session = chat_h
+        .state
+        .store
+        .create_session(dive_core::store::NewSession::plan(
+            "p",
+            "approve",
+            &dive_runtime::identity::serve(&chat_h.state.runtime.config.identity, "ada", "acme")
+                .unwrap(),
+        ))
+        .await
+        .unwrap();
+    let plan_lease = chat_h
+        .state
+        .store
+        .start_run(dive_core::store::StartRun {
+            run_id: "shared-plan-run".into(),
+            session: plan_session.id.clone(),
+            kind: dive_core::store::SessionKind::Plan,
+            holder: "pod".into(),
+            token_expires_at: None,
+            resumable: true,
+            token: None,
+            started: dive_core::store::RunStarted {
+                input: json!({}),
+                identity: dive_runtime::identity::serve(
+                    &chat_h.state.runtime.config.identity,
+                    "ada",
+                    "acme",
+                )
+                .unwrap(),
+                trace_id: None,
+                plan: None,
+                synthetic: false,
+                catalog: None,
+            },
+        })
+        .await
+        .unwrap();
+    chat_h
+        .state
+        .store
+        .suspend(
+            &plan_lease,
+            &dive_core::store::Question {
+                path: "step:go".into(),
+                prompt: "Go?".into(),
+                schema: json!({}),
+                default: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        chat_h
+            .state
+            .store
+            .answer(
+                "shared-plan-run",
+                &dive_core::store::Answer {
+                    path: "step:go".into(),
+                    by: "ada".into(),
+                    value: json!(true),
+                    token: None,
+                    jti: Some("shared-ans-jti".into()),
+                    token_expires_at: None,
+                },
+            )
+            .await
+            .unwrap(),
+        dive_core::store::AnswerOutcome::Queued
+    );
+
+    let busy_conv = chat_h.conversation("acme").await;
+    let active_tok = chat_h.turn_token("acme", &busy_conv, Some("busy-live-turn"));
+    let app = chat_h.app();
+    let active_body =
+        json!({"model": "helper", "conversation": busy_conv, "input": "work"}).to_string();
+    let active_tok_bg = active_tok.clone();
+    let in_flight = tokio::spawn(async move {
+        app.oneshot(
+            Request::post("/v1/responses")
+                .header("authorization", format!("Bearer {active_tok_bg}"))
+                .header("content-type", "application/json")
+                .body(Body::from(active_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+    });
+    for _ in 0..200 {
+        if chat_h
+            .state
+            .store
+            .get_session(&busy_conv)
+            .await
+            .unwrap()
+            .unwrap()
+            .active_run
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Legitimate same-tenant live retry preserves run_id + session_id.
+    let (status, retry_body) = chat_h.turn(&active_tok, &busy_conv, "work").await;
+    assert_eq!(
+        (status, code(&retry_body)),
+        (StatusCode::CONFLICT, "idempotency_violation"),
+        "{retry_body}"
+    );
+    assert_eq!(retry_body["error"]["run_id"], "busy-live-turn");
+    assert_eq!(retry_body["error"]["session_id"], busy_conv);
+
+    // Other-tenant live, deleted run, and answer jti all return identical 409 without ids.
+    let mut chat_conflicts = Vec::new();
+    for jti in ["chat-other-live", "chat-del-jti", "shared-ans-jti"] {
+        let tok = chat_h.turn_token("acme", &busy_conv, Some(jti));
+        let (status, body) = chat_h.turn(&tok, &busy_conv, "probe").await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::CONFLICT, "idempotency_violation"),
+            "jti={jti}: {body}"
+        );
+        assert!(body["error"].get("run_id").is_none(), "{body}");
+        assert!(body["error"].get("session_id").is_none(), "{body}");
+        chat_conflicts.push(body);
+    }
+    for body in &chat_conflicts[1..] {
+        assert_eq!(body, &chat_conflicts[0]);
+    }
+
+    // Fresh unused jti on the busy conversation returns 409 turn_in_progress.
+    let fresh_turn = chat_h.turn_token("acme", &busy_conv, Some("fresh-busy-turn"));
+    let (status, body) = chat_h.turn(&fresh_turn, &busy_conv, "next").await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "turn_in_progress"),
+        "{body}"
+    );
+    assert_eq!(in_flight.await.unwrap(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn deleting_a_session_keeps_turn_jti_rejected_over_http_on_postgres() {
+    let Ok(url) = std::env::var("DIVE_TEST_POSTGRES_URL") else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "DIVE_TEST_POSTGRES_URL must be set in CI"
+        );
+        return;
+    };
+    let schema = format!("t_{}", uuid::Uuid::new_v4().simple());
+    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::query(&format!("create schema {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let settings = dive_store::PgSettings {
+        schema: Some(schema.clone()),
+        ..dive_store::PgSettings::new(&url)
+    };
+    let pg_store = Arc::new(dive_store::PgStore::open(&settings).unwrap());
+    pg_store.migrate().await.unwrap();
+
+    let (h, _) = chat_harness_on(
+        4,
+        4,
+        vec![Say::Text("Recorded."), Say::Text("Should not run.")],
+        Some(pg_store as Arc<dyn dive_core::Store>),
+    );
+    let conv1 = h.conversation("acme").await;
+    let exp = chrono::Utc::now().timestamp() + 900;
+    let token = h.token_with(
+        None,
+        "acme",
+        "",
+        json!({"session": conv1, "jti": "pg-http-turn-1", "exp": exp}),
+    );
+    let (status, body) = h.turn(&token, &conv1, "Hello Postgres").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let stored_exp: Option<i64> = sqlx::query_scalar(&format!(
+        "select expires_at from {schema}.used_jtis where jti = 'pg-http-turn-1'"
+    ))
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    admin.close().await;
+    assert_eq!(stored_exp, Some(exp * 1000));
+
+    assert!(h.state.store.delete_session(&conv1).await.unwrap());
+    let conv2 = h.conversation("acme").await;
+    let replay = h.token_with(
+        None,
+        "acme",
+        "",
+        json!({"session": conv2, "jti": "pg-http-turn-1", "exp": exp}),
+    );
+    let (status, body) = h.turn(&replay, &conv2, "Replay").await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "idempotency_violation"),
+        "{body}"
+    );
+    assert!(body["error"].get("run_id").is_none(), "{body}");
+    assert!(body["error"].get("session_id").is_none(), "{body}");
+}

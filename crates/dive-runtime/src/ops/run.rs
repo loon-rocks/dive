@@ -246,6 +246,9 @@ pub async fn start_plan(
     if let Some(existing) = store.get_run(&run_id).await? {
         return Err(duplicate(existing, &identity.tenant));
     }
+    if store.jti_used(&run_id).await? {
+        return Err(StartFailure::JtiTaken);
+    }
     let steps = Arc::new(StepEntries::new(resumable));
     let events: Arc<dyn EventSink> = Arc::new(TeeSink::new(vec![steps.clone(), events]));
     let sealed = token.as_ref().map(|token| SealedToken::new(token.expose()));
@@ -629,6 +632,8 @@ async fn prepare(
     let mut run = Run::new(identity, events.clone()).with_id(RunId::from(meta.id.as_str()));
     if let Some(token) = &meta.token {
         let mut run_token = RunToken::new(token.expose());
+        // `meta.token_expires_at` is the high-water mark across the run's
+        // start and answer tokens (used for retention, not per-token expiry).
         if let Some(expires_at) = meta.token_expires_at {
             run_token = run_token.with_expiry(expires_at);
         }

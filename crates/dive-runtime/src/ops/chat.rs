@@ -134,6 +134,9 @@ pub async fn check_turn(
     if let Some(existing) = store.get_run(&request.run_id).await? {
         return Err(taken(existing, &request.identity.tenant));
     }
+    if store.jti_used(&request.run_id).await? {
+        return Err(TurnFailure::JtiTaken);
+    }
     if let Some(run) = session.active_run {
         return Err(TurnFailure::Busy {
             run,

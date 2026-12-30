@@ -388,6 +388,11 @@ impl Store for MemoryStore {
         Ok(self.lock().runs.get(id).cloned())
     }
 
+    async fn jti_used(&self, jti: &str) -> Result<bool, StoreError> {
+        let inner = self.lock();
+        Ok(inner.runs.contains_key(jti) || inner.used_jtis.contains_key(jti))
+    }
+
     async fn load_entries(
         &self,
         session: &str,

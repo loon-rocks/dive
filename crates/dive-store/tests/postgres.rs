@@ -315,6 +315,7 @@ async fn missing_grants_names_each_privilege_the_role_lacks() {
         format!("grant all on all tables in schema {schema} to {role}"),
         format!("grant all on all sequences in schema {schema} to {role}"),
         format!("revoke insert on {schema}.entries from {role}"),
+        format!("revoke insert on {schema}.used_jtis from {role}"),
         format!("revoke delete on {schema}.sessions from {role}"),
         format!("revoke usage on sequence {schema}.spans_ord_seq from {role}"),
     ] {
@@ -337,6 +338,7 @@ async fn missing_grants_names_each_privilege_the_role_lacks() {
         missing.grants,
         vec![
             ("sessions", "DELETE"),
+            ("used_jtis", "INSERT"),
             ("entries", "INSERT"),
             ("spans_ord_seq", "USAGE"),
         ]
@@ -1499,4 +1501,95 @@ async fn used_jtis_records_expiry_for_starts_and_answers_and_never_stores_raw_to
     let dumped = format!("{rows:?}");
     assert!(!dumped.contains("raw-start-jwt-secret"));
     assert!(!dumped.contains("raw-answer-jwt-secret"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_with_earlier_expiry_preserves_the_runs_high_water_token_expires_at() {
+    let Some((settings, store)) = migrated().await else {
+        return;
+    };
+    let start_exp = 1_800_050_000_000_i64;
+    let answer_exp = 1_800_010_000_000_i64;
+    suspended_plan_run(&store, "run-hwm", Some(start_exp)).await;
+    assert_eq!(
+        store
+            .answer("run-hwm", &go_answer("ans-shorter", Some(answer_exp)))
+            .await
+            .unwrap(),
+        AnswerOutcome::Queued
+    );
+    let run = store.get_run("run-hwm").await.unwrap().unwrap();
+    assert_eq!(run.token_expires_at, Some(start_exp));
+
+    let pool = admin(&settings).await;
+    let ans_recorded: Option<i64> =
+        sqlx::query_scalar("select expires_at from used_jtis where jti = 'ans-shorter'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    pool.close().await;
+    assert_eq!(ans_recorded, Some(answer_exp));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schema_4_rejects_answer_jti_written_by_schema_3_replica_into_runs_meta() {
+    let Some((settings, store)) = migrated().await else {
+        return;
+    };
+    let s_old = store
+        .create_session(NewSession::plan("old", "approve", &ada()))
+        .await
+        .unwrap()
+        .id;
+    // Simulate an older schema-3 replica writing a run and an answer_jti directly into `runs`
+    // without touching `used_jtis`.
+    let pool = admin(&settings).await;
+    sqlx::query("insert into runs (id, session_id, meta) values ($1, $2, $3)")
+        .bind("s3-run")
+        .bind(&s_old)
+        .bind(json!({
+            "id": "s3-run",
+            "session": s_old,
+            "kind": "plan",
+            "status": "completed",
+            "first_seq": 1,
+            "tenant": "local",
+            "owner": "ada",
+            "deployment": "serve",
+            "environment": "production",
+            "started_at": 1,
+            "answer_jtis": ["s3-ans-jti"]
+        }))
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    assert!(store.jti_used("s3-run").await.unwrap());
+    assert!(store.jti_used("s3-ans-jti").await.unwrap());
+
+    let s_new = session(&store).await;
+    assert!(matches!(
+        store
+            .start_run(start("s3-run", &s_new, "pod", SessionKind::Chat))
+            .await,
+        Err(StartError::Duplicate { ref run, .. }) if run == "s3-run"
+    ));
+    assert!(matches!(
+        store
+            .start_run(start("s3-ans-jti", &s_new, "pod", SessionKind::Chat))
+            .await,
+        Err(StartError::JtiUsed { ref jti }) if jti == "s3-ans-jti"
+    ));
+
+    suspended_plan_run(&store, "s4-live", None).await;
+    for s3_jti in ["s3-run", "s3-ans-jti"] {
+        assert_eq!(
+            store
+                .answer("s4-live", &go_answer(s3_jti, Some(1_800_005_000_000)))
+                .await
+                .unwrap(),
+            AnswerOutcome::JtiUsed
+        );
+    }
 }

@@ -6,15 +6,24 @@ create table used_jtis (
 
 create index used_jtis_expires_at on used_jtis (expires_at) where expires_at is not null;
 
+create index runs_answer_jtis on runs using gin ((meta->'answer_jtis'))
+    where jsonb_typeof(meta->'answer_jtis') = 'array';
+
 insert into used_jtis (jti, run_id, expires_at)
 select
     id,
     id,
     case
-        when jsonb_typeof(meta->'token_expires_at') = 'number'
-             and (meta->>'token_expires_at') ~ '^-?[0-9]+$'
-             and (meta->>'token_expires_at')::numeric between -9223372036854775808 and 9223372036854775807
-        then (meta->>'token_expires_at')::bigint
+        when jsonb_typeof(meta->'token_expires_at') = 'number' then
+            case
+                when (meta->>'token_expires_at') ~ '^-?[0-9]+$' then
+                    case
+                        when (meta->>'token_expires_at')::numeric between -9223372036854775808 and 9223372036854775807
+                        then (meta->>'token_expires_at')::bigint
+                        else null
+                    end
+                else null
+            end
         else null
     end
 from runs

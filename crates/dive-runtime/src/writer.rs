@@ -721,6 +721,9 @@ pub(crate) mod tests {
         async fn get_run(&self, id: &str) -> Result<Option<RunMeta>, StoreError> {
             self.inner.get_run(id).await
         }
+        async fn jti_used(&self, jti: &str) -> Result<bool, StoreError> {
+            self.inner.jti_used(jti).await
+        }
         async fn load_entries(
             &self,
             session: &str,
