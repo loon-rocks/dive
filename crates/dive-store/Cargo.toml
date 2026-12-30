@@ -27,3 +27,4 @@ tempfile = "3"
 [dev-dependencies]
 futures.workspace = true
 reqwest.workspace = true
+tracing-subscriber.workspace = true

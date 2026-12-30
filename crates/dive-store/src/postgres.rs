@@ -346,13 +346,43 @@ async fn session_for(
     row.map(Stored::read).transpose()
 }
 
-async fn run_in(tx: &mut Tx, id: &str) -> Result<Option<Stored<RunMeta>>, StoreError> {
-    let row: Option<Value> = sqlx::query_scalar("select meta from runs where id = $1")
+async fn run_row(tx: &mut Tx, id: &str) -> Result<Option<Value>, StoreError> {
+    sqlx::query_scalar("select meta from runs where id = $1")
         .bind(id)
         .fetch_optional(&mut **tx)
         .await
-        .map_err(db)?;
-    row.map(Stored::read).transpose()
+        .map_err(db)
+}
+
+async fn run_in(tx: &mut Tx, id: &str) -> Result<Option<Stored<RunMeta>>, StoreError> {
+    run_row(tx, id).await?.map(Stored::read).transpose()
+}
+
+async fn readable_active_run(
+    tx: &mut Tx,
+    id: &str,
+    meta: Value,
+) -> Result<Option<(Stored<SessionMeta>, Stored<RunMeta>)>, StoreError> {
+    let session: Stored<SessionMeta> = match Stored::read(meta) {
+        Ok(session) => session,
+        Err(error) => {
+            tracing::warn!(session = %id, error = %error, "skipping a session row this Dive can't read");
+            return Ok(None);
+        }
+    };
+    let Some(run_id) = session.active_run.as_deref() else {
+        return Ok(None);
+    };
+    let Some(meta) = run_row(tx, run_id).await? else {
+        return Ok(None);
+    };
+    match Stored::read(meta) {
+        Ok(run) => Ok(Some((session, run))),
+        Err(error) => {
+            tracing::warn!(session = %id, run = %run_id, error = %error, "skipping a run row this Dive can't read");
+            Ok(None)
+        }
+    }
 }
 
 async fn last_seq(tx: &mut Tx, session: &str) -> Result<u64, StoreError> {
@@ -770,30 +800,42 @@ impl Store for PgStore {
     async fn reap_expired(&self, limit: usize) -> Result<Vec<Reaped>, StoreError> {
         let mut tx = self.begin().await?;
         let now = self.now(&mut tx).await?;
-        let rows = sqlx::query(
-            "select meta from sessions where active_run is not null and lease_holder is not null and (lease_expires_at is null or lease_expires_at <= $1) order by lease_expires_at nulls first, id limit $2 for update skip locked",
-        )
-        .bind(now)
-        .bind(bound(limit))
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db)?;
         let mut reaped = Vec::new();
-        for row in rows {
-            let mut session: Stored<SessionMeta> = Stored::read(row.try_get("meta").map_err(db)?)?;
-            let Some(run_id) = session.active_run.clone() else {
-                continue;
-            };
-            let Some(mut run) = run_in(&mut tx, &run_id).await? else {
-                continue;
-            };
-            let messages = messages_of(&mut tx, &run_id).await?;
-            let last = last_seq(&mut tx, &session.id).await?;
-            if let Some((entry, done)) = ops::reap(&mut session, &mut run, last, messages, now) {
-                write_session(&mut tx, &session).await?;
-                write_run(&mut tx, &run).await?;
-                insert_entries(&mut tx, &session.id, &[entry]).await?;
-                reaped.push(done);
+        let mut seen: Vec<String> = Vec::new();
+        while reaped.len() < limit {
+            let skipped = seen.len() - reaped.len();
+            let wanted = (limit - reaped.len()).max(skipped);
+            let rows: Vec<(String, Value)> = sqlx::query_as(
+                "select id, meta from sessions where active_run is not null and lease_holder is not null and (lease_expires_at is null or lease_expires_at <= $1) and not (id = any($3)) order by lease_expires_at nulls first, id limit $2 for update skip locked",
+            )
+            .bind(now)
+            .bind(bound(wanted))
+            .bind(&seen)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db)?;
+            let full = rows.len() >= wanted;
+            for (id, meta) in rows {
+                if reaped.len() == limit {
+                    break;
+                }
+                let active = readable_active_run(&mut tx, &id, meta).await?;
+                seen.push(id);
+                let Some((mut session, mut run)) = active else {
+                    continue;
+                };
+                let messages = messages_of(&mut tx, &run.id).await?;
+                let last = last_seq(&mut tx, &session.id).await?;
+                if let Some((entry, done)) = ops::reap(&mut session, &mut run, last, messages, now)
+                {
+                    write_session(&mut tx, &session).await?;
+                    write_run(&mut tx, &run).await?;
+                    insert_entries(&mut tx, &session.id, &[entry]).await?;
+                    reaped.push(done);
+                }
+            }
+            if !full {
+                break;
             }
         }
         commit(tx).await?;
@@ -851,32 +893,44 @@ impl Store for PgStore {
     ) -> Result<Vec<Claimed>, StoreError> {
         let mut tx = self.begin().await?;
         let now = self.now(&mut tx).await?;
-        let rows = sqlx::query(
-            "select s.meta from runs r join sessions s on s.id = r.session_id and s.active_run = r.id where r.meta->>'status' = 'queued' and s.lease_holder is null and not (s.tenant = any($1)) order by s.updated_at, s.id limit $2 for update of s skip locked",
-        )
-        .bind(skip_tenants)
-        .bind(bound(limit))
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db)?;
         let mut claimed = Vec::new();
-        for row in rows {
-            let mut session: Stored<SessionMeta> = Stored::read(row.try_get("meta").map_err(db)?)?;
-            let Some(run_id) = session.active_run.clone() else {
-                continue;
-            };
-            let Some(mut run) = run_in(&mut tx, &run_id).await? else {
-                continue;
-            };
-            let last = last_seq(&mut tx, &session.id).await?;
-            if let Some((entry, lease)) = ops::resume(&mut session, &mut run, last, holder, now) {
-                write_session(&mut tx, &session).await?;
-                write_run(&mut tx, &run).await?;
-                insert_entries(&mut tx, &session.id, &[entry]).await?;
-                claimed.push(Claimed {
-                    lease,
-                    run: run.value,
-                });
+        let mut seen: Vec<String> = Vec::new();
+        while claimed.len() < limit {
+            let skipped = seen.len() - claimed.len();
+            let wanted = (limit - claimed.len()).max(skipped);
+            let rows: Vec<(String, Value)> = sqlx::query_as(
+                "select s.id, s.meta from runs r join sessions s on s.id = r.session_id and s.active_run = r.id where r.meta->>'status' = 'queued' and s.lease_holder is null and not (s.tenant = any($1)) and not (s.id = any($3)) order by s.updated_at, s.id limit $2 for update of s skip locked",
+            )
+            .bind(skip_tenants)
+            .bind(bound(wanted))
+            .bind(&seen)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db)?;
+            let full = rows.len() >= wanted;
+            for (id, meta) in rows {
+                if claimed.len() == limit {
+                    break;
+                }
+                let active = readable_active_run(&mut tx, &id, meta).await?;
+                seen.push(id);
+                let Some((mut session, mut run)) = active else {
+                    continue;
+                };
+                let last = last_seq(&mut tx, &session.id).await?;
+                if let Some((entry, lease)) = ops::resume(&mut session, &mut run, last, holder, now)
+                {
+                    write_session(&mut tx, &session).await?;
+                    write_run(&mut tx, &run).await?;
+                    insert_entries(&mut tx, &session.id, &[entry]).await?;
+                    claimed.push(Claimed {
+                        lease,
+                        run: run.value,
+                    });
+                }
+            }
+            if !full {
+                break;
             }
         }
         commit(tx).await?;
