@@ -8,7 +8,6 @@ use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use dive_core::run::RunToken;
 use dive_core::store::{EntryBody, NewEntry, RunMeta, RunStatus};
 use dive_core::{EventSink, TeeSink};
 use dive_llm::types::ChatMessage;
@@ -729,7 +728,7 @@ pub async fn respond(
         message,
         run_id: run_id.clone(),
         identity,
-        token: Some(RunToken::new(caller.token.clone())),
+        token: Some(caller.run_token()),
     };
     let runtime = ops::check_turn(&state.runtime, &state.store, &request)
         .await

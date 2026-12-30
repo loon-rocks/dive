@@ -472,6 +472,7 @@ pub struct Answer {
     pub value: Value,
     pub token: Option<SealedToken>,
     pub jti: Option<String>,
+    pub token_expires_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -764,6 +765,8 @@ pub enum StartError {
     Busy { active_run: String },
     #[error("run {run} already exists in session {session}")]
     Duplicate { run: String, session: String },
+    #[error("jti {jti} was already used")]
+    JtiUsed { jti: String },
     #[error(transparent)]
     Store(#[from] StoreError),
 }

@@ -74,15 +74,30 @@ impl fmt::Display for RunId {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub struct RunToken(String);
+pub struct RunToken {
+    raw: String,
+    expires_at: Option<i64>,
+}
 
 impl RunToken {
     pub fn new(token: impl Into<String>) -> Self {
-        Self(token.into())
+        Self {
+            raw: token.into(),
+            expires_at: None,
+        }
+    }
+
+    pub fn with_expiry(mut self, expires_at: i64) -> Self {
+        self.expires_at = Some(expires_at);
+        self
     }
 
     pub fn expose(&self) -> &str {
-        &self.0
+        &self.raw
+    }
+
+    pub fn expires_at(&self) -> Option<i64> {
+        self.expires_at
     }
 }
 
@@ -267,9 +282,10 @@ mod tests {
 
     #[test]
     fn a_token_debugs_redacted_and_exposes_only_on_request() {
-        let token = RunToken::new("tok_LEAKCHECK");
+        let token = RunToken::new("tok_LEAKCHECK").with_expiry(1_800_000_000_000);
         assert_eq!(format!("{token:?}"), "RunToken(redacted)");
         assert_eq!(token.expose(), "tok_LEAKCHECK");
+        assert_eq!(token.expires_at(), Some(1_800_000_000_000));
         let run = Run::new(Identity::default(), Arc::new(crate::NullSink)).with_token(token);
         assert!(!format!("{run:?}").contains("tok_LEAKCHECK"));
     }

@@ -149,6 +149,7 @@ pub struct Claims {
     pub session: Option<String>,
     #[serde(default)]
     pub jti: Option<String>,
+    pub exp: u64,
 }
 
 impl Claims {
@@ -177,11 +178,23 @@ impl Claims {
             )))
         }
     }
+
+    pub fn expires_at_ms(&self) -> i64 {
+        i64::try_from(self.exp)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1000)
+    }
 }
 
 pub struct Caller {
     pub claims: Claims,
     pub token: String,
+}
+
+impl Caller {
+    pub fn run_token(&self) -> dive_core::run::RunToken {
+        dive_core::run::RunToken::new(self.token.clone()).with_expiry(self.claims.expires_at_ms())
+    }
 }
 
 impl FromRequestParts<Arc<AppState>> for Caller {

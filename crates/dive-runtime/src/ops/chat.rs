@@ -1,4 +1,4 @@
-use crate::chat::{ChatStart, EntryTap, RunTaken, SessionBusy, TurnAs};
+use crate::chat::{ChatStart, EntryTap, JtiTaken, RunTaken, SessionBusy, TurnAs};
 use crate::identity::RunOrigin;
 use crate::ops::run::RunControl;
 use crate::runtime::{PipelineHooks, Runtime};
@@ -199,10 +199,13 @@ pub fn run_turn(turning: Turning) -> TurnExecution {
                         session: busy.session.clone(),
                     });
                 }
+                if error.downcast_ref::<JtiTaken>().is_some() {
+                    return Err(TurnFailure::JtiTaken);
+                }
                 if error.downcast_ref::<RunTaken>().is_some() {
                     return Err(match store.get_run(&request.run_id).await? {
                         Some(existing) => taken(existing, &request.identity.tenant),
-                        None => TurnFailure::Internal(error),
+                        None => TurnFailure::JtiTaken,
                     });
                 }
                 Err(TurnFailure::Internal(error))

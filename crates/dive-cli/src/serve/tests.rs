@@ -2553,3 +2553,152 @@ async fn a_chat_turn_never_takes_an_answer_and_its_stream_never_suspends() {
     assert_eq!(entry_kinds(&events).last(), Some(&"run_ended"));
     assert!(!events.iter().any(|(_, event, _)| event == "suspended"));
 }
+
+#[tokio::test]
+async fn start_turn_and_answer_propagate_verified_token_expiry_to_the_store() {
+    let (base, _calls) = app_server().await;
+    let h = http_harness(&base, false);
+    let start_exp = chrono::Utc::now().timestamp() + 600;
+    let start_token = h.token_with(
+        Some("approve"),
+        "acme",
+        "",
+        json!({"jti": "plan-exp-run", "exp": start_exp}),
+    );
+    let (status, body) = h
+        .post("/v1/plans/approve/runs", &start_token, "{\"input\": {}}")
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    h.status_becomes("plan-exp-run", "suspended").await;
+    let meta = h
+        .state
+        .store
+        .get_run("plan-exp-run")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta.token_expires_at, Some(start_exp * 1000));
+
+    let answer_exp = start_exp + 900;
+    let answer_token = h.token_with(
+        Some("approve"),
+        "acme",
+        "",
+        json!({"jti": "plan-exp-ans", "exp": answer_exp}),
+    );
+    let (status, body) = h
+        .post(
+            "/v1/runs/plan-exp-run/answers",
+            &answer_token,
+            &json!({"path": "step:go", "answer": {"ok": true}}).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    h.status_becomes("plan-exp-run", "completed").await;
+    let meta = h
+        .state
+        .store
+        .get_run("plan-exp-run")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta.token_expires_at, Some(answer_exp * 1000));
+
+    let (chat_h, _) = chat_harness(vec![Say::Text("Hi!")]);
+    let session = chat_h.conversation("acme").await;
+    let turn_exp = chrono::Utc::now().timestamp() + 1200;
+    let turn_token = chat_h.token_with(
+        None,
+        "acme",
+        "",
+        json!({"session": session, "jti": "turn-exp-run", "exp": turn_exp}),
+    );
+    let (status, body) = chat_h.turn(&turn_token, &session, "Hello").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let turn_meta = chat_h
+        .state
+        .store
+        .get_run("turn-exp-run")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn_meta.token_expires_at, Some(turn_exp * 1000));
+}
+
+#[tokio::test]
+async fn deleting_a_session_keeps_start_turn_and_answer_jtis_rejected_with_409() {
+    let (base, _calls) = app_server().await;
+    let h = http_harness(&base, false);
+    let start_token = h.token_with(Some("approve"), "acme", "", json!({"jti": "del-plan-1"}));
+    let (status, started) = h
+        .post("/v1/plans/approve/runs", &start_token, "{\"input\": {}}")
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let session_id = started["session_id"].as_str().unwrap().to_string();
+    h.status_becomes("del-plan-1", "suspended").await;
+
+    let answer_token = h.token_with(Some("approve"), "acme", "", json!({"jti": "del-ans-1"}));
+    let (status, body) = h
+        .post(
+            "/v1/runs/del-plan-1/answers",
+            &answer_token,
+            &json!({"path": "step:go", "answer": {"ok": true}}).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    h.status_becomes("del-plan-1", "completed").await;
+
+    assert!(h.state.store.delete_session(&session_id).await.unwrap());
+
+    // Replaying either the deleted run's start jti or answer jti to start a run returns 409.
+    for token in [&start_token, &answer_token] {
+        let (status, body) = h
+            .post("/v1/plans/approve/runs", token, "{\"input\": {}}")
+            .await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::CONFLICT, "idempotency_violation"),
+            "{body}"
+        );
+        assert!(body["error"].get("run_id").is_none(), "{body}");
+        assert!(body["error"].get("session_id").is_none(), "{body}");
+    }
+
+    // Replaying either jti to answer another suspended run also returns 409.
+    let (_, started2) = h.start("approve", "acme", json!({})).await;
+    let run2 = started2["run_id"].as_str().unwrap().to_string();
+    h.status_becomes(&run2, "suspended").await;
+    for token in [&start_token, &answer_token] {
+        let (status, body) = h
+            .post(
+                &format!("/v1/runs/{run2}/answers"),
+                token,
+                &json!({"path": "step:go", "answer": {"ok": true}}).to_string(),
+            )
+            .await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::CONFLICT, "idempotency_violation"),
+            "{body}"
+        );
+    }
+
+    // Chat turn jti also stays rejected after its conversation session is deleted.
+    let (chat_h, _) = chat_harness(vec![Say::Text("First."), Say::Text("Second.")]);
+    let conv1 = chat_h.conversation("acme").await;
+    let turn_token = chat_h.turn_token("acme", &conv1, Some("del-turn-1"));
+    let (status, body) = chat_h.turn(&turn_token, &conv1, "Hello").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(chat_h.state.store.delete_session(&conv1).await.unwrap());
+
+    let conv2 = chat_h.conversation("acme").await;
+    let replay_turn = chat_h.turn_token("acme", &conv2, Some("del-turn-1"));
+    let (status, body) = chat_h.turn(&replay_turn, &conv2, "Replay").await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "idempotency_violation"),
+        "{body}"
+    );
+    assert!(body["error"].get("run_id").is_none(), "{body}");
+    assert!(body["error"].get("session_id").is_none(), "{body}");
+}

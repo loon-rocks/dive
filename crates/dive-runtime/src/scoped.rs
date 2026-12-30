@@ -120,6 +120,7 @@ impl Store for ScopedStore {
                     "run id {run} is already in use"
                 )))),
             },
+            Err(StartError::JtiUsed { jti }) => Err(StartError::JtiUsed { jti }),
             other => other,
         }
     }

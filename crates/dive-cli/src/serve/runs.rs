@@ -264,6 +264,7 @@ pub async fn answer(
         value,
         token: Some(SealedToken::new(caller.token.clone())),
         jti: Some(jti),
+        token_expires_at: Some(claims.expires_at_ms()),
     };
     match state.store.answer(&run, &answer).await? {
         AnswerOutcome::Queued => {}

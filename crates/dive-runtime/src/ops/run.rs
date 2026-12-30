@@ -628,7 +628,11 @@ async fn prepare(
     let events: Arc<dyn EventSink> = Arc::new(TeeSink::new(vec![steps, events]));
     let mut run = Run::new(identity, events.clone()).with_id(RunId::from(meta.id.as_str()));
     if let Some(token) = &meta.token {
-        run = run.with_token(RunToken::new(token.expose()));
+        let mut run_token = RunToken::new(token.expose());
+        if let Some(expires_at) = meta.token_expires_at {
+            run_token = run_token.with_expiry(expires_at);
+        }
+        run = run.with_token(run_token);
     }
     execute(
         &runtime,
@@ -683,7 +687,7 @@ async fn begin(
         session: session.id.clone(),
         kind: SessionKind::Plan,
         holder: crate::writer::holder().to_string(),
-        token_expires_at: None,
+        token_expires_at: run.token.as_ref().and_then(RunToken::expires_at),
         started: RunStarted {
             input: input.clone(),
             identity: run.identity.clone(),
@@ -704,8 +708,9 @@ async fn begin(
             Err(match error {
                 StartError::Duplicate { .. } => match store.get_run(run.id.as_str()).await? {
                     Some(existing) => duplicate(existing, &run.identity.tenant),
-                    None => StartFailure::Internal(anyhow::Error::new(error)),
+                    None => StartFailure::JtiTaken,
                 },
+                StartError::JtiUsed { .. } => StartFailure::JtiTaken,
                 other => StartFailure::Internal(anyhow::Error::new(other)),
             })
         }

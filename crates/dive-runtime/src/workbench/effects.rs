@@ -83,7 +83,10 @@ impl Workbench {
                     session,
                     kind: dive_core::store::SessionKind::Chat,
                     holder: crate::writer::holder().to_string(),
-                    token_expires_at: None,
+                    token_expires_at: run
+                        .token
+                        .as_ref()
+                        .and_then(dive_core::run::RunToken::expires_at),
                     resumable: false,
                     token: None,
                     started: dive_core::store::RunStarted {

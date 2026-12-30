@@ -18,7 +18,7 @@ Every request to `dive serve` except `/healthz`, `/readyz`, `/openapi.json` and 
 | `scope` | Space-separated scopes, such as `plans:read runs:read runs:cancel`. |
 | `plan` | On a start, equals the plan in the path. On an answer, equals the run's plan. |
 | `session` | On a [chat turn](/serve/chat#turn-tokens), equals the request's `conversation`. |
-| `jti` | On a start or a chat turn, not used by any earlier run: 1 to 128 letters, digits, `-`, `_`, `.` or `~`. It becomes the run's id. On an answer, the same form, and neither a run's id nor the `jti` of an earlier answer to the run. |
+| `jti` | On a start or a chat turn, not used by any earlier run or answer: 1 to 128 letters, digits, `-`, `_`, `.` or `~`. It becomes the run's id. On an answer, the same form, and neither a run's id nor the `jti` of an earlier answer. |
 
 ```json Start token
 {
@@ -58,7 +58,7 @@ Sign a fresh start token for each run, and a fresh turn token for each chat turn
 
 ## Retrying a start
 
-A start whose `jti` already started a run gets `409 idempotency_violation`, with the run and its session in the body. When the earlier run belongs to another tenant, the body names neither. When a start's connection drops before you see the response, retry with the same token: you either start the run or learn which run it already started, and can watch that one.
+A start whose `jti` already started a run gets `409 idempotency_violation`, with the run and its session in the body. When the earlier run belongs to another tenant, its session was deleted, or the `jti` was used by an answer, the body names neither. When a start's connection drops before you see the response, retry with the same token: you either start the run or learn which run it already started, and can watch that one.
 
 ```json
 { "error": { "code": "idempotency_violation", "message": "run 7f3c… already started", "run_id": "7f3c…", "session_id": "a91e04c2b7d1" } }
