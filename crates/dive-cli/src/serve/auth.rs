@@ -149,6 +149,7 @@ pub struct Claims {
     pub session: Option<String>,
     #[serde(default)]
     pub jti: Option<String>,
+    pub exp: u64,
 }
 
 impl Claims {
@@ -177,11 +178,23 @@ impl Claims {
             )))
         }
     }
+
+    pub fn expires_at_ms(&self) -> i64 {
+        i64::try_from(self.exp)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1000)
+    }
 }
 
 pub struct Caller {
     pub claims: Claims,
     pub token: String,
+}
+
+impl Caller {
+    pub fn run_token(&self) -> dive_core::run::RunToken {
+        dive_core::run::RunToken::new(self.token.clone()).with_expiry(self.claims.expires_at_ms())
+    }
 }
 
 impl FromRequestParts<Arc<AppState>> for Caller {
@@ -208,5 +221,35 @@ impl FromRequestParts<Arc<AppState>> for Caller {
             claims,
             token: token.to_string(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Claims;
+
+    fn claims_with_exp(exp: u64) -> Claims {
+        Claims {
+            sub: "ada".into(),
+            tenant: "acme".into(),
+            scope: String::new(),
+            plan: None,
+            session: None,
+            jti: None,
+            exp,
+        }
+    }
+
+    #[test]
+    fn claims_expires_at_ms_converts_seconds_and_saturates_on_overflow() {
+        assert_eq!(
+            claims_with_exp(1_762_880_831).expires_at_ms(),
+            1_762_880_831_000
+        );
+        assert_eq!(
+            claims_with_exp((i64::MAX / 1000) as u64 + 1).expires_at_ms(),
+            i64::MAX
+        );
+        assert_eq!(claims_with_exp(u64::MAX).expires_at_ms(), i64::MAX);
     }
 }

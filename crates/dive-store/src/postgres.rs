@@ -1,3 +1,33 @@
+//! Postgres-backed `Store` shared by `dive serve` replicas and clients.
+//!
+//! # Replay protection (`used_jtis`)
+//!
+//! `used_jtis (jti primary key, run_id, expires_at)` has no foreign key to
+//! `sessions` or `runs`, so deleting a session cascades to its runs, entries
+//! and spans without releasing any used `jti`. Start/turn runs and answers
+//! reserve their `jti` atomically inside the operation transaction via
+//! `insert ... on conflict (jti) do nothing`; a rolled-back transaction never
+//! leaves a reservation behind. Only the `jti`, `run_id` and token expiry
+//! (epoch milliseconds, nullable for local runs and legacy rows migrated from
+//! schema <= 3) are stored — never raw tokens. During a schema-3/4 rolling
+//! deploy, `jti_taken` also checks live `runs.meta->'answer_jtis'` (via the
+//! partial GIN index `runs_answer_jtis`) so answer `jti`s written by older
+//! schema-3 replicas are still rejected on schema-4 replicas while their runs
+//! exist, and `delete_session` locks the session and its runs before
+//! backfilling any missing `runs` and `answer_jtis` into `used_jtis` prior to
+//! cascading so schema-3-written runs/answers stay rejected even if deleted
+//! after the rollout finishes.
+//!
+//! # Deferred retention and partitioning
+//!
+//! Automatic session retention and `used_jtis` cleanup are intentionally not
+//! built yet, and `entries` remains keyed by `(session_id, seq)` without
+//! monthly partitioning (decision recorded in issue #309). When retention is
+//! added later, plan on batched deletes rather than rebuilding `entries` for
+//! month partitioning unless load testing warrants partitioning, and retain
+//! `used_jtis` rows at least until `expires_at` + JWT leeway (30s) + clock skew
+//! has passed.
+
 use crate::session::{self as ops, Clock};
 use dive_core::store::{
     check_batch, messages_in, Answer, AnswerOutcome, Attachment, CancelOutcome, Claimed, Entry,
@@ -24,15 +54,16 @@ static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| {
     migrator
 });
 
-pub const POSTGRES_SCHEMA: i64 = 3;
+pub const POSTGRES_SCHEMA: i64 = 4;
 
-pub const POSTGRES_SCHEMA_FLOOR: i64 = 3;
+pub const POSTGRES_SCHEMA_FLOOR: i64 = 4;
 
 type Tx = Transaction<'static, Postgres>;
 
-pub const SESSION_GRANTS: [(&str, &[&str]); 5] = [
+pub const SESSION_GRANTS: [(&str, &[&str]); 6] = [
     ("sessions", &["SELECT", "INSERT", "UPDATE", "DELETE"]),
     ("runs", &["SELECT", "INSERT", "UPDATE"]),
+    ("used_jtis", &["SELECT", "INSERT"]),
     ("entries", &["SELECT", "INSERT"]),
     ("spans", &["SELECT", "INSERT"]),
     ("tool_shapes", &["SELECT", "INSERT", "UPDATE"]),
@@ -518,6 +549,102 @@ async fn insert_entries(tx: &mut Tx, session: &str, entries: &[Entry]) -> Result
     Ok(())
 }
 
+async fn jti_taken<'e>(
+    executor: impl sqlx::Executor<'e, Database = Postgres>,
+    jti: &str,
+) -> Result<Option<StartError>, StoreError> {
+    let row: (Option<String>, bool) = sqlx::query_as(
+        "select \
+            (select session_id from runs where id = $1), \
+            exists(select 1 from used_jtis where jti = $1) \
+                or exists(select 1 from runs where jsonb_typeof(meta->'answer_jtis') = 'array' and (meta->'answer_jtis') ? $1)",
+    )
+    .bind(jti)
+    .fetch_one(executor)
+    .await
+    .map_err(db)?;
+    Ok(match row {
+        (Some(session), _) => Some(StartError::Duplicate {
+            run: jti.to_string(),
+            session,
+        }),
+        (None, true) => Some(StartError::JtiUsed {
+            jti: jti.to_string(),
+        }),
+        (None, false) => None,
+    })
+}
+
+async fn reserve_jti(
+    tx: &mut Tx,
+    jti: &str,
+    run_id: &str,
+    expires_at: Option<i64>,
+) -> Result<bool, StoreError> {
+    let inserted = sqlx::query(
+        "insert into used_jtis (jti, run_id, expires_at) values ($1, $2, $3) on conflict (jti) do nothing",
+    )
+    .bind(jti)
+    .bind(run_id)
+    .bind(expires_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(db)?;
+    Ok(inserted.rows_affected() == 1)
+}
+
+async fn backfill_session_jtis(tx: &mut Tx, session_id: &str) -> Result<(), StoreError> {
+    sqlx::query(
+        "insert into used_jtis (jti, run_id, expires_at) \
+         select \
+             id, \
+             id, \
+             case \
+                 when jsonb_typeof(meta->'token_expires_at') = 'number' then \
+                     case \
+                         when (meta->>'token_expires_at') ~ '^-?[0-9]+$' then \
+                             case \
+                                 when (meta->>'token_expires_at')::numeric between -9223372036854775808 and 9223372036854775807 \
+                                 then (meta->>'token_expires_at')::bigint \
+                                 else null \
+                             end \
+                         else null \
+                     end \
+                 else null \
+             end \
+         from runs \
+         where session_id = $1 \
+         on conflict (jti) do nothing",
+    )
+    .bind(session_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(db)?;
+    sqlx::query(
+        "insert into used_jtis (jti, run_id, expires_at) \
+         select \
+             elem #>> '{}', \
+             runs.id, \
+             null \
+         from runs \
+         cross join lateral jsonb_array_elements( \
+             case \
+                 when jsonb_typeof(runs.meta->'answer_jtis') = 'array' then runs.meta->'answer_jtis' \
+                 else '[]'::jsonb \
+             end \
+         ) as elem \
+         where runs.session_id = $1 \
+           and jsonb_typeof(elem) = 'string' \
+           and length(elem #>> '{}') > 0 \
+         on conflict (jti) do nothing",
+    )
+    .bind(session_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
 async fn commit(tx: Tx) -> Result<(), StoreError> {
     tx.commit().await.map_err(db)
 }
@@ -553,6 +680,20 @@ impl PgStore {
             .fetch_optional(&self.pool)
             .await
             .map_err(db)
+    }
+
+    async fn jti_taken(&self, jti: &str) -> Result<Option<StartError>, StoreError> {
+        self.ready().await?;
+        jti_taken(&self.pool, jti).await
+    }
+
+    async fn duplicate_or_used(&self, jti: &str) -> Result<StartError, StoreError> {
+        Ok(self
+            .jti_taken(jti)
+            .await?
+            .unwrap_or_else(|| StartError::JtiUsed {
+                jti: jti.to_string(),
+            }))
     }
 }
 
@@ -660,12 +801,29 @@ impl Store for PgStore {
     }
 
     async fn delete_session(&self, id: &str) -> Result<bool, StoreError> {
-        self.ready().await?;
-        let deleted = sqlx::query("delete from sessions where id = $1")
+        let mut tx = self.begin().await?;
+        let exists: Option<String> =
+            sqlx::query_scalar("select id from sessions where id = $1 for update")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db)?;
+        if exists.is_none() {
+            tx.rollback().await.map_err(db)?;
+            return Ok(false);
+        }
+        sqlx::query("select id from runs where session_id = $1 order by id for update")
             .bind(id)
-            .execute(&self.pool)
+            .fetch_all(&mut *tx)
             .await
             .map_err(db)?;
+        backfill_session_jtis(&mut tx, id).await?;
+        let deleted = sqlx::query("delete from sessions where id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        commit(tx).await?;
         Ok(deleted.rows_affected() > 0)
     }
 
@@ -694,19 +852,33 @@ impl Store for PgStore {
     }
 
     async fn start_run(&self, start: StartRun) -> Result<Lease, StartError> {
-        if let Some(session) = self.existing_run(&start.run_id).await? {
-            return Err(StartError::Duplicate {
-                run: start.run_id.clone(),
-                session,
-            });
+        if let Some(error) = self.jti_taken(&start.run_id).await? {
+            return Err(error);
         }
         let mut tx = self.begin().await?;
         let now = self.now(&mut tx).await?;
         let mut session = session_for(&mut tx, &start.session, "update")
             .await?
             .ok_or_else(|| no_session(&start.session))?;
+        if session.active_run.is_some() {
+            if let Some(error) = jti_taken(&mut *tx, &start.run_id).await? {
+                tx.rollback().await.map_err(db)?;
+                return Err(error);
+            }
+        }
         let last = last_seq(&mut tx, &start.session).await?;
         let started = ops::start(&mut session, last, &start, now)?;
+        if !reserve_jti(
+            &mut tx,
+            &started.run.id,
+            &started.run.id,
+            started.run.token_expires_at,
+        )
+        .await?
+        {
+            tx.rollback().await.map_err(db)?;
+            return Err(self.duplicate_or_used(&start.run_id).await?);
+        }
         let inserted = sqlx::query(
             "insert into runs (id, session_id, meta) values ($1, $2, $3) on conflict (id) do nothing",
         )
@@ -718,14 +890,7 @@ impl Store for PgStore {
         .map_err(db)?;
         if inserted.rows_affected() == 0 {
             tx.rollback().await.map_err(db)?;
-            let session = self
-                .existing_run(&start.run_id)
-                .await?
-                .unwrap_or_else(|| start.session.clone());
-            return Err(StartError::Duplicate {
-                run: start.run_id.clone(),
-                session,
-            });
+            return Err(self.duplicate_or_used(&start.run_id).await?);
         }
         write_session(&mut tx, &session).await?;
         insert_entries(
@@ -867,6 +1032,12 @@ impl Store for PgStore {
             .await?
             .ok_or_else(|| no_session(&session_id))?;
         let mut meta = run_in(&mut tx, run).await?.ok_or_else(|| no_run(run))?;
+        if let Some(jti) = &answer.jti {
+            if jti_taken(&mut *tx, jti).await?.is_some() {
+                tx.rollback().await.map_err(db)?;
+                return Ok(AnswerOutcome::JtiUsed);
+            }
+        }
         let last = last_seq(&mut tx, &session_id).await?;
         let entry = match ops::answer(&mut session, &mut meta, last, answer, now) {
             Ok(entry) => entry,
@@ -875,6 +1046,12 @@ impl Store for PgStore {
                 return Ok(outcome);
             }
         };
+        if let Some(jti) = &answer.jti {
+            if !reserve_jti(&mut tx, jti, &meta.id, answer.token_expires_at).await? {
+                tx.rollback().await.map_err(db)?;
+                return Ok(AnswerOutcome::JtiUsed);
+            }
+        }
         write_run(&mut tx, &meta).await?;
         write_session(&mut tx, &session).await?;
         insert_entries(&mut tx, &session_id, &[entry]).await?;
@@ -943,6 +1120,10 @@ impl Store for PgStore {
             .map_err(db)?;
         row.map(|meta| serde_json::from_value(meta).map_err(json))
             .transpose()
+    }
+
+    async fn jti_used(&self, jti: &str) -> Result<bool, StoreError> {
+        Ok(self.jti_taken(jti).await?.is_some())
     }
 
     async fn load_entries(

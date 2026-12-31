@@ -29,7 +29,10 @@ pub async fn begin(
         session: session.id,
         kind: SessionKind::Plan,
         holder: crate::writer::holder().to_string(),
-        token_expires_at: None,
+        token_expires_at: run
+            .token
+            .as_ref()
+            .and_then(dive_core::run::RunToken::expires_at),
         resumable: false,
         token: None,
         started: RunStarted {
@@ -149,5 +152,26 @@ mod tests {
                 .status,
             RunStatus::Failed
         );
+    }
+
+    #[tokio::test]
+    async fn a_plan_run_propagates_its_run_token_expiry_to_the_store() {
+        let store: Arc<dyn Store> = Arc::new(dive_store::MemoryStore::new());
+        let exp = 1_800_000_000_000_i64;
+        let run = Run::new(
+            crate::ops::session::tests::identity(),
+            Arc::new(dive_core::NullSink),
+        )
+        .with_token(dive_core::run::RunToken::new("tok").with_expiry(exp));
+        let doc: PlanDoc =
+            serde_yaml::from_str("identifier: digest\nname: Digest\ndescription: d\nsteps: []\n")
+                .unwrap();
+        let writer = begin(&store, &run, &doc, &serde_json::json!({}), None, None)
+            .await
+            .unwrap();
+        let meta = store.get_run(run.id.as_str()).await.unwrap().unwrap();
+        assert_eq!(meta.token_expires_at, Some(exp));
+        assert!(meta.token.is_none());
+        writer.finish(RunEnded::completed(None)).await.unwrap();
     }
 }

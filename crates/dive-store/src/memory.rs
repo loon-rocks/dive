@@ -31,6 +31,7 @@ struct Inner {
     shapes: HashMap<String, ToolShape>,
     sessions: HashMap<String, Held>,
     runs: HashMap<String, RunMeta>,
+    used_jtis: HashMap<String, (String, Option<i64>)>,
 }
 
 struct Held {
@@ -195,6 +196,11 @@ impl Store for MemoryStore {
                 session: existing.session.clone(),
             });
         }
+        if inner.used_jtis.contains_key(&start.run_id) {
+            return Err(StartError::JtiUsed {
+                jti: start.run_id.clone(),
+            });
+        }
         let held = inner
             .sessions
             .get_mut(&start.session)
@@ -202,6 +208,10 @@ impl Store for MemoryStore {
         let last = held.last_seq();
         let started = ops::start(&mut held.meta, last, &start, now)?;
         held.entries.push(started.entry);
+        inner.used_jtis.insert(
+            started.run.id.clone(),
+            (started.run.id.clone(), started.run.token_expires_at),
+        );
         inner.runs.insert(started.run.id.clone(), started.run);
         Ok(started.lease)
     }
@@ -300,14 +310,29 @@ impl Store for MemoryStore {
     async fn answer(&self, run: &str, answer: &Answer) -> Result<AnswerOutcome, StoreError> {
         let now = self.now();
         let mut inner = self.lock();
-        let Inner { sessions, runs, .. } = &mut *inner;
+        let Inner {
+            sessions,
+            runs,
+            used_jtis,
+            ..
+        } = &mut *inner;
+        let jti_used = answer
+            .jti
+            .as_deref()
+            .is_some_and(|jti| runs.contains_key(jti) || used_jtis.contains_key(jti));
         let meta = runs.get_mut(run).ok_or_else(|| no_run(run))?;
         let held = sessions
             .get_mut(&meta.session)
             .ok_or_else(|| no_session(&meta.session))?;
+        if jti_used {
+            return Ok(AnswerOutcome::JtiUsed);
+        }
         let last = held.last_seq();
         match ops::answer(&mut held.meta, meta, last, answer, now) {
             Ok(entry) => {
+                if let Some(jti) = &answer.jti {
+                    used_jtis.insert(jti.clone(), (meta.id.clone(), answer.token_expires_at));
+                }
                 held.entries.push(entry);
                 Ok(AnswerOutcome::Queued)
             }
@@ -361,6 +386,11 @@ impl Store for MemoryStore {
 
     async fn get_run(&self, id: &str) -> Result<Option<RunMeta>, StoreError> {
         Ok(self.lock().runs.get(id).cloned())
+    }
+
+    async fn jti_used(&self, jti: &str) -> Result<bool, StoreError> {
+        let inner = self.lock();
+        Ok(inner.runs.contains_key(jti) || inner.used_jtis.contains_key(jti))
     }
 
     async fn load_entries(

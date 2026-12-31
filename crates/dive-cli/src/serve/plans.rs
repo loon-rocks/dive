@@ -6,7 +6,6 @@ use axum::extract::{Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use dive_core::run::RunToken;
 use dive_core::store::Claimed;
 use dive_runtime::ops::run::{self, PlanInfo, RunControl, StartFailure, StartPlan};
 use serde::{Deserialize, Serialize};
@@ -189,7 +188,7 @@ pub async fn start(
         title: body.title,
         run_id,
         identity,
-        token: Some(RunToken::new(caller.token)),
+        token: Some(caller.run_token()),
         resumable: true,
     };
     let starting = Arc::clone(&state);

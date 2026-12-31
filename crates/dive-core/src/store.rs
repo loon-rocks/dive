@@ -438,6 +438,9 @@ pub struct RunMeta {
     pub owner: String,
     pub deployment: String,
     pub environment: String,
+    /// High-water mark of verified token expiry (epoch ms) across this run's
+    /// start and answer tokens; each individual `jti` keeps its own exact
+    /// expiry in Postgres `used_jtis`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_expires_at: Option<i64>,
     pub started_at: i64,
@@ -472,6 +475,7 @@ pub struct Answer {
     pub value: Value,
     pub token: Option<SealedToken>,
     pub jti: Option<String>,
+    pub token_expires_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -764,6 +768,8 @@ pub enum StartError {
     Busy { active_run: String },
     #[error("run {run} already exists in session {session}")]
     Duplicate { run: String, session: String },
+    #[error("jti {jti} was already used")]
+    JtiUsed { jti: String },
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -1014,6 +1020,11 @@ pub trait Store: Send + Sync {
     ) -> Result<Vec<Claimed>, StoreError>;
 
     async fn get_run(&self, id: &str) -> Result<Option<RunMeta>, StoreError>;
+    /// Whether `jti` has already been used by any run or answer (including
+    /// deleted sessions on backends that track `used_jtis`).
+    async fn jti_used(&self, jti: &str) -> Result<bool, StoreError> {
+        Ok(self.get_run(jti).await?.is_some())
+    }
     async fn load_entries(
         &self,
         session: &str,

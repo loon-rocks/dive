@@ -247,6 +247,12 @@ pub fn answer(
     if answer.token.is_some() {
         run.token = answer.token.clone();
     }
+    if let Some(expires_at) = answer.token_expires_at {
+        run.token_expires_at = Some(
+            run.token_expires_at
+                .map_or(expires_at, |existing| existing.max(expires_at)),
+        );
+    }
     if let Some(jti) = &answer.jti {
         run.answer_jtis.push(jti.clone());
     }

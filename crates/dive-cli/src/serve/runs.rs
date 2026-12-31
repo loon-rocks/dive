@@ -226,10 +226,7 @@ pub async fn answer(
             "a jti is 1 to {MAX_JTI} letters, digits, `-`, `_`, `.` or `~`"
         )));
     }
-    if jti == meta.id
-        || meta.answer_jtis.contains(&jti)
-        || state.store.get_run(&jti).await?.is_some()
-    {
+    if jti == meta.id || meta.answer_jtis.contains(&jti) || state.store.jti_used(&jti).await? {
         return Err(ServeError::JtiTaken);
     }
     let Json(request) =
@@ -264,6 +261,7 @@ pub async fn answer(
         value,
         token: Some(SealedToken::new(caller.token.clone())),
         jti: Some(jti),
+        token_expires_at: Some(claims.expires_at_ms()),
     };
     match state.store.answer(&run, &answer).await? {
         AnswerOutcome::Queued => {}

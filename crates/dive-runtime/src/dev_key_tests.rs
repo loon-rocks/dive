@@ -56,6 +56,10 @@ fn a_minted_token_verifies_against_the_public_key() {
             &serde_json::json!("triage")
         )
     );
+    assert_eq!(
+        token.expires_at(),
+        claims["exp"].as_i64().map(|exp| exp * 1000)
+    );
 }
 
 #[test]

@@ -200,8 +200,10 @@ impl DevMinter {
         run_id: &str,
         plan: Option<&str>,
     ) -> Result<dive_core::run::RunToken> {
-        let claims = self.claims(identity, run_id, plan, chrono::Utc::now().timestamp());
-        Ok(dive_core::run::RunToken::new(self.key.sign(&claims)?))
+        let now = chrono::Utc::now().timestamp();
+        let claims = self.claims(identity, run_id, plan, now);
+        let expires_at = (now + TOKEN_LIFETIME_SECS).saturating_mul(1000);
+        Ok(dive_core::run::RunToken::new(self.key.sign(&claims)?).with_expiry(expires_at))
     }
 }
 

@@ -120,6 +120,7 @@ impl Store for ScopedStore {
                     "run id {run} is already in use"
                 )))),
             },
+            Err(StartError::JtiUsed { jti }) => Err(StartError::JtiUsed { jti }),
             other => other,
         }
     }
@@ -186,6 +187,10 @@ impl Store for ScopedStore {
 
     async fn get_run(&self, id: &str) -> Result<Option<RunMeta>, StoreError> {
         self.run(id).await
+    }
+
+    async fn jti_used(&self, jti: &str) -> Result<bool, StoreError> {
+        self.inner.jti_used(jti).await
     }
 
     async fn load_entries(

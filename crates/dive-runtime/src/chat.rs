@@ -464,6 +464,10 @@ pub struct RunTaken {
     pub session: String,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("this token's jti was already used")]
+pub struct JtiTaken;
+
 pub type EntryTap = Arc<dyn Fn(&NewEntry, Option<u64>) + Send + Sync>;
 
 #[derive(Default)]
@@ -565,7 +569,7 @@ impl ChatSession {
             session: meta.id.clone(),
             kind: SessionKind::Chat,
             holder: crate::writer::holder().to_string(),
-            token_expires_at: None,
+            token_expires_at: run.token.as_ref().and_then(RunToken::expires_at),
             resumable: false,
             token: None,
             started: RunStarted {
@@ -783,6 +787,9 @@ impl ChatSession {
                     }
                     Err(StartError::Duplicate { run, session }) if turn_as.is_some() => {
                         return Err(RunTaken { run, session }.into());
+                    }
+                    Err(StartError::JtiUsed { .. }) if turn_as.is_some() => {
+                        return Err(JtiTaken.into());
                     }
                     Err(error) if turn_as.is_some() => return Err(error.into()),
                     Err(error) => {

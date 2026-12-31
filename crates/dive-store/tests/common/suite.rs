@@ -564,6 +564,7 @@ fn answer(path: &str, token: Option<&str>) -> Answer {
         value: serde_json::json!({"ok": true}),
         token: token.map(SealedToken::new),
         jti: None,
+        token_expires_at: None,
     }
 }
 
