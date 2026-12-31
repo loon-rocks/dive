@@ -8,7 +8,12 @@ use dive_core::store::{
 };
 use dive_store::{PgSettings, PgStore, POSTGRES_SCHEMA, POSTGRES_SCHEMA_FLOOR};
 use serde_json::json;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
 fn ada() -> Identity {
     Identity {
@@ -229,12 +234,8 @@ async fn a_database_at_the_floor_is_accepted() {
     session(&store).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_database_a_newer_dive_migrated_opens_runs_and_migrates_unchanged() {
-    let Some((settings, _)) = migrated().await else {
-        return;
-    };
-    let admin = admin(&settings).await;
+async fn apply_future_schema(settings: &PgSettings) {
+    let admin = admin(settings).await;
     for statement in [
         "alter table sessions add column added_later text",
         "alter table runs add column added_later bigint not null default 0",
@@ -244,6 +245,14 @@ async fn a_database_a_newer_dive_migrated_opens_runs_and_migrates_unchanged() {
         sqlx::query(statement).execute(&admin).await.unwrap();
     }
     admin.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_a_newer_dive_migrated_opens_runs_and_migrates_unchanged() {
+    let Some((settings, _)) = migrated().await else {
+        return;
+    };
+    apply_future_schema(&settings).await;
     let store = PgStore::open(&settings).unwrap();
     let id = session(&store).await;
     let lease = store
@@ -297,6 +306,301 @@ async fn the_schema_reads_none_before_migrating_and_the_current_version_after() 
     assert_eq!(store.schema().await.unwrap(), None);
     store.migrate().await.unwrap();
     assert_eq!(store.schema().await.unwrap(), Some(POSTGRES_SCHEMA));
+}
+
+async fn list_count(store: &PgStore) -> usize {
+    store
+        .list_sessions(&SessionFilter::default(), Page::ALL)
+        .await
+        .unwrap()
+        .sessions
+        .len()
+}
+
+async fn list_err(store: &PgStore) -> String {
+    store
+        .list_sessions(&SessionFilter::default(), Page::ALL)
+        .await
+        .unwrap_err()
+        .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_schema_check_recovers_after_migration() {
+    // External handle migrates after original handle sees "no Dive schema".
+    let Some(external_settings) = pg::fresh_schema().await else {
+        return;
+    };
+    let original = PgStore::open(&external_settings).unwrap();
+    let err = list_err(&original).await;
+    assert!(err.contains("no Dive schema"), "{err}");
+
+    PgStore::open(&external_settings)
+        .unwrap()
+        .migrate()
+        .await
+        .unwrap();
+
+    assert_eq!(list_count(&original).await, 0);
+    let id = session(&original).await;
+    assert_eq!(list_count(&original).await, 1);
+    assert!(original.get_session(&id).await.unwrap().is_some());
+
+    // Same handle migrates after seeing "no Dive schema".
+    let same_settings = pg::fresh_schema().await.unwrap();
+    let same = PgStore::open(&same_settings).unwrap();
+    let err = list_err(&same).await;
+    assert!(err.contains("no Dive schema"), "{err}");
+
+    same.migrate().await.unwrap();
+
+    assert_eq!(list_count(&same).await, 0);
+    let id = session(&same).await;
+    assert_eq!(list_count(&same).await, 1);
+    assert!(same.get_session(&id).await.unwrap().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_below_floor_schema_check_recovers_after_migration() {
+    let Some((settings, _)) = migrated().await else {
+        return;
+    };
+    let pool = admin(&settings).await;
+    // Mark migrations at/above the floor unapplied without touching DDL so the test stays
+    // independent of whichever migration sits at POSTGRES_SCHEMA_FLOOR.
+    sqlx::query("update _sqlx_migrations set success = false where version >= $1")
+        .bind(POSTGRES_SCHEMA_FLOOR)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let below = POSTGRES_SCHEMA_FLOOR - 1;
+    let supported_handle = PgStore::open(&settings).unwrap();
+    let future_handle = PgStore::open(&settings).unwrap();
+    for handle in [&supported_handle, &future_handle] {
+        let err = list_err(handle).await;
+        assert!(err.contains(&format!("schema {below} ")), "{err}");
+        assert!(
+            err.contains(&format!("needs {POSTGRES_SCHEMA_FLOOR} or later")),
+            "{err}"
+        );
+    }
+
+    // Bring the database back to supported schema (>= POSTGRES_SCHEMA_FLOOR): first handle recovers.
+    sqlx::query("update _sqlx_migrations set success = true where version >= $1")
+        .bind(POSTGRES_SCHEMA_FLOOR)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    PgStore::open(&settings).unwrap().migrate().await.unwrap();
+
+    assert_eq!(list_count(&supported_handle).await, 0);
+    let first_id = session(&supported_handle).await;
+    assert!(supported_handle
+        .get_session(&first_id)
+        .await
+        .unwrap()
+        .is_some());
+
+    // Advance to future schema 99 (reusing #324's future-schema setup):
+    // both the already-recovered handle and the handle that only saw below-floor succeed.
+    apply_future_schema(&settings).await;
+
+    let second_id = session(&supported_handle).await;
+    assert_eq!(list_count(&supported_handle).await, 2);
+    assert!(supported_handle
+        .get_session(&second_id)
+        .await
+        .unwrap()
+        .is_some());
+
+    assert_eq!(list_count(&future_handle).await, 2);
+    let third_id = session(&future_handle).await;
+    assert_eq!(list_count(&future_handle).await, 3);
+    assert!(future_handle
+        .get_session(&third_id)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unmigrated_schema_check_recovers_after_external_migration_to_future_schema() {
+    let Some(settings) = pg::fresh_schema().await else {
+        return;
+    };
+    let original = PgStore::open(&settings).unwrap();
+    let err = list_err(&original).await;
+    assert!(err.contains("no Dive schema"), "{err}");
+
+    let external = PgStore::open(&settings).unwrap();
+    external.migrate().await.unwrap();
+    apply_future_schema(&settings).await;
+    assert_eq!(external.schema().await.unwrap(), Some(99));
+
+    assert_eq!(list_count(&original).await, 0);
+    let id = session(&original).await;
+    let lease = original
+        .start_run(start("r-future", &id, "older", SessionKind::Chat))
+        .await
+        .unwrap();
+    original
+        .end_run(&lease, RunEnded::completed(None))
+        .await
+        .unwrap();
+    assert_eq!(
+        original.get_run("r-future").await.unwrap().unwrap().status,
+        RunStatus::Completed
+    );
+    assert_eq!(list_count(&original).await, 1);
+}
+
+struct TcpProxy {
+    addr: SocketAddr,
+    online: Arc<AtomicBool>,
+    cutoff: Arc<Notify>,
+    conns: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    accept: JoinHandle<()>,
+}
+
+impl TcpProxy {
+    async fn start_offline(upstream: String) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let online = Arc::new(AtomicBool::new(false));
+        let cutoff = Arc::new(Notify::new());
+        let conns: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let accept_online = online.clone();
+        let accept_cutoff = cutoff.clone();
+        let accept_conns = conns.clone();
+        let accept = tokio::spawn(async move {
+            loop {
+                let Ok((mut inbound, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut guard = accept_conns.lock().unwrap();
+                if !accept_online.load(Ordering::SeqCst) {
+                    drop(guard);
+                    drop(inbound);
+                    continue;
+                }
+                let upstream = upstream.clone();
+                let online = accept_online.clone();
+                let cutoff = accept_cutoff.clone();
+                let handle = tokio::spawn(async move {
+                    let notified = cutoff.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !online.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let connected = tokio::select! {
+                        _ = &mut notified => return,
+                        connected = TcpStream::connect(&upstream) => connected,
+                    };
+                    let Ok(mut outbound) = connected else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = &mut notified => {}
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                    }
+                });
+                guard.push(handle);
+            }
+        });
+
+        Self {
+            addr,
+            online,
+            cutoff,
+            conns,
+            accept,
+        }
+    }
+
+    fn set_online(&self) {
+        self.online.store(true, Ordering::SeqCst);
+    }
+
+    async fn set_offline(&self) {
+        let handles = {
+            let mut guard = self.conns.lock().unwrap();
+            self.online.store(false, Ordering::SeqCst);
+            self.cutoff.notify_waiters();
+            std::mem::take(&mut *guard)
+        };
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for TcpProxy {
+    fn drop(&mut self) {
+        self.online.store(false, Ordering::SeqCst);
+        self.cutoff.notify_waiters();
+        self.accept.abort();
+        if let Ok(mut guard) = self.conns.lock() {
+            for handle in guard.drain(..) {
+                handle.abort();
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_schema_check_on_connection_error_recovers_when_postgres_becomes_reachable() {
+    let Some((settings, _)) = migrated().await else {
+        return;
+    };
+    let mut url = reqwest::Url::parse(&settings.url).unwrap();
+    let upstream = format!(
+        "{}:{}",
+        url.host_str().unwrap_or("127.0.0.1"),
+        url.port().unwrap_or(5432)
+    );
+    let proxy = TcpProxy::start_offline(upstream).await;
+    url.set_host(Some("127.0.0.1")).unwrap();
+    url.set_port(Some(proxy.addr.port())).unwrap();
+    let proxied = PgSettings {
+        url: url.to_string(),
+        ..settings
+    };
+
+    let store = PgStore::open(&proxied).unwrap();
+
+    // Offline before first schema check: fails with "postgres:" and does not stick.
+    for _ in 0..2 {
+        let err = list_err(&store).await;
+        assert!(err.contains("postgres:"), "{err}");
+    }
+
+    // Online: original handle completes schema check and read/write.
+    proxy.set_online();
+    assert_eq!(list_count(&store).await, 0);
+    let first_id = session(&store).await;
+    assert!(store.get_session(&first_id).await.unwrap().is_some());
+
+    // Repeated post-success offline/online toggles fail and recover via PgPool.
+    for expected in [1usize, 2usize] {
+        proxy.set_offline().await;
+        let read_err = list_err(&store).await;
+        assert!(read_err.contains("postgres:"), "{read_err}");
+        let write_err = store
+            .create_session(NewSession::chat("t", "chat", &ada()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(write_err.contains("postgres:"), "{write_err}");
+
+        proxy.set_online();
+        assert_eq!(list_count(&store).await, expected);
+        let id = session(&store).await;
+        assert!(store.get_session(&id).await.unwrap().is_some());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
